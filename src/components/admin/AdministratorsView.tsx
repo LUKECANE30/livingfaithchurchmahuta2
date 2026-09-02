@@ -2,7 +2,15 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useChurch } from '../../context/ChurchContext';
 import { AdminProfile, AdminRole } from '../../types';
-import { listAllAdmins, updateAdminRole, toggleAdminActiveStatus, createNewAdminRecord } from '../../services/adminService';
+import { 
+  listAllAdmins, 
+  updateAdminRole, 
+  toggleAdminActiveStatus, 
+  createNewAdminRecord,
+  deleteAdminUser,
+  purgeAllTestAdmins,
+  isTestAdmin
+} from '../../services/adminService';
 import {
   ShieldCheck,
   UserPlus,
@@ -13,7 +21,9 @@ import {
   Calendar,
   Lock,
   Sparkles,
-  AlertTriangle
+  AlertTriangle,
+  Trash2,
+  RefreshCw
 } from 'lucide-react';
 
 export const AdministratorsView: React.FC = () => {
@@ -22,6 +32,7 @@ export const AdministratorsView: React.FC = () => {
 
   const [admins, setAdmins] = useState<AdminProfile[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [purging, setPurging] = useState<boolean>(false);
 
   // New admin form
   const [showAddForm, setShowAddForm] = useState<boolean>(false);
@@ -33,8 +44,11 @@ export const AdministratorsView: React.FC = () => {
   const fetchAdmins = async () => {
     setLoading(true);
     try {
+      // First ensure any test admins are expunged
+      await purgeAllTestAdmins();
       const data = await listAllAdmins();
-      setAdmins(data);
+      // Filter out any test accounts from view
+      setAdmins(data.filter((a) => !isTestAdmin(a)));
     } catch (err: unknown) {
       console.error(err);
     } finally {
@@ -45,6 +59,46 @@ export const AdministratorsView: React.FC = () => {
   useEffect(() => {
     fetchAdmins();
   }, []);
+
+  const handlePurgeTestAccounts = async () => {
+    if (!isSuperAdmin) {
+      showToast('error', 'Only Super Administrators can purge test accounts.');
+      return;
+    }
+    setPurging(true);
+    try {
+      const { deletedCount } = await purgeAllTestAdmins();
+      showToast('success', `Test administrators purged successfully (${deletedCount} removed).`);
+      await fetchAdmins();
+    } catch (err) {
+      showToast('error', 'Failed to purge test accounts.');
+    } finally {
+      setPurging(false);
+    }
+  };
+
+  const handleDeleteAdmin = async (targetUid: string, name: string) => {
+    if (!isSuperAdmin) {
+      showToast('error', 'Only Super Administrators can delete admin accounts.');
+      return;
+    }
+    if (targetUid === user?.uid || targetUid === adminProfile?.uid) {
+      showToast('error', 'You cannot delete your own active administrator account.');
+      return;
+    }
+    if (!confirm(`Are you sure you want to permanently delete administrator "${name}"?`)) {
+      return;
+    }
+
+    try {
+      await deleteAdminUser(targetUid);
+      showToast('success', `Administrator "${name}" deleted.`);
+      fetchAdmins();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Deletion failed.';
+      showToast('error', msg);
+    }
+  };
 
   const handleRoleChange = async (targetUid: string, role: AdminRole) => {
     if (!isSuperAdmin) {
@@ -124,13 +178,25 @@ export const AdministratorsView: React.FC = () => {
         </div>
 
         {isSuperAdmin && (
-          <button
-            onClick={() => setShowAddForm(!showAddForm)}
-            className="bg-gradient-to-r from-red-600 to-red-700 hover:from-red-700 hover:to-red-800 text-white font-bold px-4 py-2.5 rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-md hover:shadow-lg shadow-red-600/25 transition-all shrink-0 tracking-tight active:scale-95"
-          >
-            <UserPlus className="w-4 h-4" />
-            <span>{showAddForm ? 'Cancel' : 'Authorize New Admin'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              onClick={handlePurgeTestAccounts}
+              disabled={purging}
+              title="Purge all test/demo administrators from Firestore and local cache"
+              className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold px-3.5 py-2.5 rounded-xl text-xs sm:text-sm flex items-center gap-2 border border-slate-300 transition-all disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${purging ? 'animate-spin' : ''}`} />
+              <span>{purging ? 'Purging...' : 'Purge Test Accounts'}</span>
+            </button>
+
+            <button
+              onClick={() => setShowAddForm(!showAddForm)}
+              className="bg-gradient-to-r from-red-600 to-red-700 hover:from-red-700 hover:to-red-800 text-white font-bold px-4 py-2.5 rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-md hover:shadow-lg shadow-red-600/25 transition-all shrink-0 tracking-tight active:scale-95"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>{showAddForm ? 'Cancel' : 'Authorize New Admin'}</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -296,6 +362,16 @@ export const AdministratorsView: React.FC = () => {
                             }`}
                           >
                             {adm.isActive !== false ? 'Disable' : 'Enable'}
+                          </button>
+
+                          <button
+                            onClick={() => handleDeleteAdmin(adm.uid, adm.displayName || adm.email)}
+                            disabled={isCurrent}
+                            title={isCurrent ? "Cannot delete your own active account" : "Delete administrator permanently"}
+                            className="text-xs px-2 py-1 rounded-lg font-semibold text-rose-700 hover:bg-rose-100 transition-colors disabled:opacity-30 flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
                           </button>
                         </div>
                       </td>

@@ -31,7 +31,6 @@ export const LoginView: React.FC = () => {
     loginWithGoogle, 
     signupWithEmail, 
     resetPassword,
-    loginDemo, 
     isOnline 
   } = useAuth();
   const { settings, showToast } = useChurch();
@@ -172,15 +171,6 @@ export const LoginView: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleQuickDemo = (role: 'super_admin' | 'admin') => {
-    onSuccess();
-    loginDemo(role);
-    showToast(
-      'success',
-      `Signed in as ${role === 'super_admin' ? 'Super Administrator' : 'Standard Admin'} (Demo Mode)`
-    );
   };
 
   return (
@@ -572,39 +562,6 @@ export const LoginView: React.FC = () => {
               </button>
             )}
           </form>
-
-          {/* Quick Demo Access Bar */}
-          <div className="pt-3.5 border-t border-slate-200 space-y-2">
-            <div className="flex items-center justify-between text-xs text-slate-600">
-              <span className="flex items-center gap-1 font-extrabold text-red-600">
-                <Sparkles className="w-3.5 h-3.5" />
-                Quick Demo Access:
-              </span>
-              <span className="text-[10px] text-slate-400 font-semibold">1-Click Sign In</span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                id="demo-super-admin-btn"
-                onClick={() => handleQuickDemo('super_admin')}
-                className="p-2.5 rounded-xl bg-red-50 hover:bg-red-100 text-xs font-bold text-red-700 border border-red-200 flex flex-col items-center text-center transition-all hover:scale-[1.02]"
-              >
-                <span>Super Admin</span>
-                <span className="text-[10px] font-medium text-red-600/80">Full control & Delete</span>
-              </button>
-
-              <button
-                type="button"
-                id="demo-admin-btn"
-                onClick={() => handleQuickDemo('admin')}
-                className="p-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-800 border border-slate-200 flex flex-col items-center text-center transition-all hover:scale-[1.02]"
-              >
-                <span>Standard Admin</span>
-                <span className="text-[10px] font-medium text-slate-500">View & Edit records</span>
-              </button>
-            </div>
-          </div>
         </div>
 
         {/* Footer */}

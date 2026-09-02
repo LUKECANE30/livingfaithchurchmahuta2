@@ -31,7 +31,7 @@ import {
   generateGoogleCalendarWebUrl,
   SyncResult
 } from '../../services/calendarService';
-import { getAllAdmins } from '../../services/adminService';
+import { getAllAdmins, isTestAdmin } from '../../services/adminService';
 import { AdminUser } from '../../types';
 import { downloadBirthdaysICS } from '../../lib/icalExport';
 import { useRateLimit } from '../../hooks/useRateLimit';
@@ -85,8 +85,10 @@ export const GoogleCalendarSyncModal: React.FC<GoogleCalendarSyncModalProps> = (
 
       // Fetch super admins
       getAllAdmins().then((admins) => {
-        const supers = admins.filter((a) => a.role === 'super_admin' && a.status === 'active');
-        // Ensure current active user or known super admins are present
+        const supers = admins.filter(
+          (a) => a.role === 'super_admin' && a.status === 'active' && !isTestAdmin(a)
+        );
+        // Ensure only real super admins are present
         setSuperAdmins(supers);
       });
     }

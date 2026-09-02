@@ -11,7 +11,14 @@ import {
 } from 'firebase/auth';
 import { auth, googleAuthProvider, formatFirebaseError } from '../lib/firebase';
 import { AdminUser, AdminRole } from '../types';
-import { getAdminProfile, findAdminByEmail, saveAdminUser, getAllAdmins } from '../services/adminService';
+import { 
+  getAdminProfile, 
+  findAdminByEmail, 
+  saveAdminUser, 
+  getAllAdmins,
+  purgeAllTestAdmins,
+  isTestAdmin
+} from '../services/adminService';
 import { logAuditEvent } from '../services/auditService';
 
 interface AuthContextType {
@@ -48,8 +55,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isDemoMode, setIsDemoMode] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Monitor network connectivity
+  // Purge test admins and monitor network connectivity
   useEffect(() => {
+    // Immediately remove legacy test admins and demo session storage
+    purgeAllTestAdmins().catch(() => {});
+    try {
+      localStorage.removeItem(DEMO_USER_KEY);
+    } catch {}
+
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
 
@@ -72,9 +85,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           let profile = await getAdminProfile(user.uid);
           
           // If not found by UID, check if this email was pre-authorized
-          if (!profile && user.email) {
+          if ((!profile || isTestAdmin(profile)) && user.email) {
             const preAuth = await findAdminByEmail(user.email);
-            if (preAuth) {
+            if (preAuth && !isTestAdmin(preAuth)) {
               profile = {
                 ...preAuth,
                 uid: user.uid,
@@ -87,7 +100,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
           }
 
-          if (profile) {
+          if (profile && !isTestAdmin(profile)) {
             // Check suspension
             if (profile.status === 'suspended' || profile.isActive === false) {
               console.warn("Suspended user session detected");
@@ -96,13 +109,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else {
             // Check existing admins count to decide default role
             const existingAdmins = await getAllAdmins();
-            const isFirstUser = existingAdmins.length === 0 || existingAdmins.every(a => a.uid.startsWith('demo') || a.uid.startsWith('super_admin_lead'));
+            const isFirstSuperUser = existingAdmins.length === 0 || user.email?.toLowerCase() === 'lukejirehcane@gmail.com';
             
             const newProfile: AdminUser = {
               uid: user.uid,
-              email: user.email || 'admin@gracelandchapel.org',
+              email: user.email || '',
               displayName: user.displayName || user.email?.split('@')[0] || 'Church Administrator',
-              role: isFirstUser ? 'super_admin' : 'admin',
+              role: isFirstSuperUser ? 'super_admin' : 'admin',
               status: 'active',
               isActive: true,
               photoURL: user.photoURL || undefined,
@@ -118,34 +131,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           console.error("Error loading user profile:", e);
         }
       } else {
-        // Check if demo user is stored locally
-        const demo = localStorage.getItem(DEMO_USER_KEY);
-        if (demo) {
-          try {
-            const parsed = JSON.parse(demo);
-            setAdminProfile(parsed);
-            setIsDemoMode(true);
-          } catch {
-            setAdminProfile(null);
-            setIsDemoMode(false);
-          }
-        } else {
-          // Initialize a convenient default Super Admin session for immediate access
-          const defaultSession: AdminUser = {
-            uid: 'super_admin_lead',
-            email: 'lead.pastor@gracelandchapel.org',
-            displayName: 'Pastor David Emmanuel',
-            role: 'super_admin',
-            status: 'active',
-            isActive: true,
-            createdAt: '2021-01-01T00:00:00.000Z',
-            lastLogin: new Date().toISOString()
-          };
-          setAdminProfile(defaultSession);
-          setIsDemoMode(true);
-          localStorage.setItem(DEMO_USER_KEY, JSON.stringify(defaultSession));
-        }
+        // No authenticated session: DO NOT load or seed any test/demo admin
+        try {
+          localStorage.removeItem(DEMO_USER_KEY);
+        } catch {}
+        setAdminProfile(null);
         setCurrentUser(null);
+        setIsDemoMode(false);
       }
       setLoading(false);
     });
@@ -219,7 +211,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setAdminProfile(updated);
       } else {
         const existingAdmins = await getAllAdmins();
-        const isFirstUser = existingAdmins.length === 0 || existingAdmins.every(a => a.uid.startsWith('demo') || a.uid.startsWith('super_admin_lead'));
+        const isFirstUser = existingAdmins.length === 0 || user.email?.toLowerCase() === 'lukejirehcane@gmail.com';
         
         const newProfile: AdminUser = {
           uid: user.uid,
@@ -264,29 +256,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return registerAdmin(email, pass, name, 'admin');
   };
 
-  const loginDemo = async (role: AdminRole = 'super_admin'): Promise<void> => {
-    setError(null);
-    const demoAdmin: AdminUser = {
-      uid: role === 'super_admin' ? 'demo_super_admin' : 'demo_standard_admin',
-      email: role === 'super_admin' ? 'lead.pastor@gracelandchapel.org' : 'secretary@gracelandchapel.org',
-      displayName: role === 'super_admin' ? 'Pastor David Emmanuel (Super Admin)' : 'Deaconess Grace (Admin)',
-      role,
-      status: 'active',
-      isActive: true,
-      authProvider: 'demo',
-      createdAt: new Date().toISOString(),
-      lastLogin: new Date().toISOString()
-    };
-    setAdminProfile(demoAdmin);
-    setIsDemoMode(true);
-    localStorage.setItem(DEMO_USER_KEY, JSON.stringify(demoAdmin));
-    await logAuditEvent(
-      'ADMIN_LOGIN',
-      demoAdmin.uid,
-      demoAdmin.displayName,
-      'auth',
-      `Switched administrator session to: ${demoAdmin.displayName}`
-    );
+  const loginDemo = async (): Promise<void> => {
+    localStorage.removeItem(DEMO_USER_KEY);
+    setAdminProfile(null);
+    setIsDemoMode(false);
+    throw new Error("Test and demo administrators have been permanently removed. Please log in with an authorized church administrator account.");
   };
 
   const registerAdmin = async (
@@ -300,11 +274,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const cred = await createUserWithEmailAndPassword(auth, email, pass);
       await updateProfile(cred.user, { displayName: name });
       
+      const existing = await getAllAdmins();
+      const resolvedRole: AdminRole = 
+        existing.length === 0 || email.toLowerCase() === 'lukejirehcane@gmail.com' 
+          ? 'super_admin' 
+          : role;
+
       const newAdmin: AdminUser = {
         uid: cred.user.uid,
         email,
         displayName: name,
-        role,
+        role: resolvedRole,
         status: 'active',
         isActive: true,
         authProvider: 'password',
