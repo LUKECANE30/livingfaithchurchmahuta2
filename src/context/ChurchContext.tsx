@@ -1,0 +1,580 @@
+import React, { createContext, useContext, useEffect, useState, useMemo } from 'react';
+import { Member, ChurchSettings, MemberFilters } from '../types';
+import { 
+  subscribeToMembers, 
+  createMember, 
+  updateMember, 
+  softDeleteMember, 
+  restoreMember, 
+  hardDeleteMember, 
+  generateNextMemberId, 
+  checkForDuplicates,
+  importSpreadsheetResponses,
+  getCachedMembers
+} from '../services/memberService';
+import { getChurchSettings, updateChurchSettings, DEFAULT_CHURCH_SETTINGS } from '../services/settingsService';
+import { useAuth } from './AuthContext';
+
+export interface ToastMessage {
+  id: string;
+  type: 'success' | 'error' | 'info' | 'warning';
+  message: string;
+}
+
+export interface BirthdayMember extends Member {
+  age: number;
+  daysUntilBirthday: number;
+  formattedBirthday: string;
+  birthMonth?: number;
+  birthDay?: number;
+}
+
+interface ChurchContextType {
+  members: Member[];
+  deletedMembers: Member[];
+  loading: boolean;
+  settings: ChurchSettings;
+  filters: MemberFilters;
+  setFilters: React.Dispatch<React.SetStateAction<MemberFilters>>;
+  resetFilters: () => void;
+  filteredMembers: Member[];
+  // Stats
+  stats: {
+    totalMembers: number;
+    maleMembers: number;
+    femaleMembers: number;
+    otherMembers: number;
+    membersWithPhotos: number;
+    activeMembers: number;
+    baptizedMembers: number;
+    newMembersThisMonth: number;
+    ageDistribution: Record<string, number>;
+    departmentDistribution: Record<string, number>;
+    statusDistribution: Record<string, number>;
+    genderDistribution: Record<string, number>;
+  };
+  // Birthday collections
+  birthdaysToday: BirthdayMember[];
+  birthdaysThisWeek: BirthdayMember[];
+  birthdaysThisMonth: BirthdayMember[];
+  allUpcomingBirthdays: BirthdayMember[];
+  // Actions
+  addNewMember: (data: Omit<Member, 'id' | 'createdAt' | 'updatedAt' | 'isDeleted'>) => Promise<Member>;
+  editMember: (memberId: string, updates: Partial<Member>) => Promise<Member>;
+  removeMember: (memberId: string) => Promise<void>;
+  restoreDeletedMember: (memberId: string) => Promise<void>;
+  permanentlyDeleteMember: (memberId: string) => Promise<void>;
+  importSpreadsheetData: () => Promise<{ importedCount: number; updatedCount: number }>;
+  saveSettings: (updates: Partial<ChurchSettings>) => Promise<void>;
+  saveChurchSettings: (updates: Partial<ChurchSettings>) => Promise<void>;
+  getNextId: () => Promise<string>;
+  toasts: ToastMessage[];
+  showToast: (type: ToastMessage['type'], message: string) => void;
+  removeToast: (id: string) => void;
+}
+
+const defaultFilters: MemberFilters = {
+  searchQuery: '',
+  gender: 'all',
+  department: 'all',
+  unit: 'all',
+  membershipStatus: 'all',
+  baptismStatus: 'all',
+  maritalStatus: 'all',
+  ageRange: 'all',
+  sortBy: 'fullName',
+  sortDirection: 'asc'
+};
+
+const ChurchContext = createContext<ChurchContextType | undefined>(undefined);
+
+export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { adminProfile } = useAuth();
+  const [allMembers, setAllMembers] = useState<Member[]>([]);
+  const [settings, setSettings] = useState<ChurchSettings>(DEFAULT_CHURCH_SETTINGS);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [filters, setFilters] = useState<MemberFilters>(defaultFilters);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const showToast = (type: ToastMessage['type'], message: string) => {
+    const id = `toast_${Date.now()}_${Math.random()}`;
+    setToasts((prev) => [...prev, { id, type, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  };
+
+  const removeToast = (id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
+
+  // Load Settings
+  useEffect(() => {
+    getChurchSettings().then((s) => setSettings(s));
+  }, []);
+
+  // Subscribe to real-time members
+  useEffect(() => {
+    setLoading(true);
+    const unsubscribe = subscribeToMembers(
+      (data) => {
+        setAllMembers(data);
+        setLoading(false);
+      },
+      (err) => {
+        console.warn("Real-time listener issue:", err);
+        setLoading(false);
+      }
+    );
+
+    return () => unsubscribe();
+  }, []);
+
+  const activeMembers = useMemo(() => {
+    return allMembers.filter((m) => !m.isDeleted);
+  }, [allMembers]);
+
+  const deletedMembers = useMemo(() => {
+    return allMembers.filter((m) => m.isDeleted);
+  }, [allMembers]);
+
+  // Safe helper to parse DOB string without UTC timezone shifts
+  const parseDOB = (dobString?: string): { year: number; month: number; day: number } | null => {
+    if (!dobString) return null;
+    const clean = dobString.trim().split('T')[0];
+    const parts = clean.split('-').map(Number);
+    if (parts.length === 3 && !isNaN(parts[0]) && !isNaN(parts[1]) && !isNaN(parts[2])) {
+      return { year: parts[0], month: parts[1] - 1, day: parts[2] }; // month is 0-indexed
+    }
+    const d = new Date(dobString);
+    if (!isNaN(d.getTime())) {
+      return { year: d.getFullYear(), month: d.getMonth(), day: d.getDate() };
+    }
+    return null;
+  };
+
+  // Calculate age from YYYY-MM-DD
+  const calculateAge = (dobString: string): number => {
+    const parsed = parseDOB(dobString);
+    if (!parsed) return 0;
+    const today = new Date();
+    const currentYear = today.getFullYear();
+    const currentMonth = today.getMonth();
+    const currentDay = today.getDate();
+
+    let age = currentYear - parsed.year;
+    if (currentMonth < parsed.month || (currentMonth === parsed.month && currentDay < parsed.day)) {
+      age--;
+    }
+    return Math.max(0, age);
+  };
+
+  // Calculate Birthday Lists
+  const { birthdaysToday, birthdaysThisWeek, birthdaysThisMonth, allUpcomingBirthdays } = useMemo(() => {
+    const today = new Date();
+    const currentMonth = today.getMonth(); // 0-indexed (0 = Jan, 8 = Sep)
+    const currentDate = today.getDate();
+    const currentYear = today.getFullYear();
+
+    // today midnight for clean day calculation
+    const todayMidnight = new Date(currentYear, currentMonth, currentDate);
+
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+    const enriched: BirthdayMember[] = activeMembers
+      .filter((m) => m.dateOfBirth && m.dateOfBirth.trim().length > 0)
+      .map((m) => {
+        const parsed = parseDOB(m.dateOfBirth);
+        if (!parsed) {
+          return {
+            ...m,
+            age: 0,
+            daysUntilBirthday: 999,
+            formattedBirthday: m.dateOfBirth,
+            birthMonth: 0,
+            birthDay: 1
+          };
+        }
+
+        const age = calculateAge(m.dateOfBirth);
+        const { month: birthMonth, day: birthDay } = parsed;
+
+        // Next birthday date calculation
+        let nextBday = new Date(currentYear, birthMonth, birthDay);
+        if (nextBday.getTime() < todayMidnight.getTime()) {
+          nextBday = new Date(currentYear + 1, birthMonth, birthDay);
+        }
+
+        const diffTime = nextBday.getTime() - todayMidnight.getTime();
+        const daysUntil = Math.round(diffTime / (1000 * 60 * 60 * 24));
+
+        const formattedBirthday = `${monthNames[birthMonth]} ${birthDay}`;
+        const isToday = birthMonth === currentMonth && birthDay === currentDate;
+        const turningAge = isToday ? age : age + 1;
+
+        return {
+          ...m,
+          age: turningAge || age,
+          daysUntilBirthday: daysUntil < 0 ? 0 : daysUntil,
+          formattedBirthday,
+          birthMonth,
+          birthDay
+        };
+      });
+
+    // Sort all upcoming by nearest days until birthday
+    const sortedUpcoming = [...enriched].sort((a, b) => a.daysUntilBirthday - b.daysUntilBirthday);
+
+    const bToday = enriched.filter((m) => {
+      const parsed = parseDOB(m.dateOfBirth);
+      return parsed ? parsed.month === currentMonth && parsed.day === currentDate : false;
+    });
+
+    const bThisWeek = enriched.filter((m) => m.daysUntilBirthday >= 0 && m.daysUntilBirthday <= 7);
+
+    const bThisMonth = enriched.filter((m) => {
+      const parsed = parseDOB(m.dateOfBirth);
+      return parsed ? parsed.month === currentMonth : false;
+    });
+
+    return {
+      birthdaysToday: bToday,
+      birthdaysThisWeek: bThisWeek,
+      birthdaysThisMonth: bThisMonth,
+      allUpcomingBirthdays: sortedUpcoming
+    };
+  }, [activeMembers]);
+
+  // Compute Statistics
+  const stats = useMemo(() => {
+    const total = activeMembers.length;
+    let male = 0;
+    let female = 0;
+    let other = 0;
+    let withPhotos = 0;
+    let activeStatus = 0;
+    let baptized = 0;
+    let newThisMonth = 0;
+
+    const now = new Date();
+    const currentMonth = now.getMonth();
+    const currentYear = now.getFullYear();
+
+    const ageGroups: Record<string, number> = {
+      '0-17': 0,
+      '18-35': 0,
+      '36-50': 0,
+      '51-65': 0,
+      '66+': 0
+    };
+
+    const deptCounts: Record<string, number> = {};
+    const statusCounts: Record<string, number> = {};
+    const genderCounts: Record<string, number> = { Male: 0, Female: 0, Other: 0 };
+
+    for (const m of activeMembers) {
+      if (m.gender === 'Male') {
+        male++;
+        genderCounts.Male = (genderCounts.Male || 0) + 1;
+      } else if (m.gender === 'Female') {
+        female++;
+        genderCounts.Female = (genderCounts.Female || 0) + 1;
+      } else {
+        other++;
+        genderCounts.Other = (genderCounts.Other || 0) + 1;
+      }
+
+      if (m.photoURL && m.photoURL.trim() !== '') {
+        withPhotos++;
+      }
+
+      if (m.membershipStatus === 'Active') {
+        activeStatus++;
+      }
+      statusCounts[m.membershipStatus] = (statusCounts[m.membershipStatus] || 0) + 1;
+
+      if (m.baptismStatus === 'Baptized') {
+        baptized++;
+      }
+
+      // Check joined this month
+      if (m.dateJoined) {
+        const dj = new Date(m.dateJoined);
+        if (!isNaN(dj.getTime()) && dj.getMonth() === currentMonth && dj.getFullYear() === currentYear) {
+          newThisMonth++;
+        }
+      }
+
+      // Age group
+      if (m.dateOfBirth) {
+        const age = calculateAge(m.dateOfBirth);
+        if (age <= 17) ageGroups['0-17']++;
+        else if (age <= 35) ageGroups['18-35']++;
+        else if (age <= 50) ageGroups['36-50']++;
+        else if (age <= 65) ageGroups['51-65']++;
+        else ageGroups['66+']++;
+      }
+
+      // Department
+      const dept = m.department || 'Unassigned';
+      deptCounts[dept] = (deptCounts[dept] || 0) + 1;
+    }
+
+    return {
+      totalMembers: total,
+      maleMembers: male,
+      femaleMembers: female,
+      otherMembers: other,
+      membersWithPhotos: withPhotos,
+      activeMembers: activeStatus,
+      baptizedMembers: baptized,
+      newMembersThisMonth: newThisMonth,
+      ageDistribution: ageGroups,
+      departmentDistribution: deptCounts,
+      statusDistribution: statusCounts,
+      genderDistribution: genderCounts
+    };
+  }, [activeMembers]);
+
+  // Filtered & Sorted Members
+  const filteredMembers = useMemo(() => {
+    return activeMembers.filter((m) => {
+      // Search Query
+      if (filters.searchQuery.trim()) {
+        const q = filters.searchQuery.toLowerCase().trim();
+        const matchesName = m.fullName.toLowerCase().includes(q);
+        const matchesPhone = m.phoneNumber.toLowerCase().includes(q);
+        const matchesId = m.memberId.toLowerCase().includes(q);
+        const matchesDept = (m.department || '').toLowerCase().includes(q);
+        const matchesUnit = (m.unit || '').toLowerCase().includes(q);
+        const matchesEmail = (m.email || '').toLowerCase().includes(q);
+
+        if (!matchesName && !matchesPhone && !matchesId && !matchesDept && !matchesUnit && !matchesEmail) {
+          return false;
+        }
+      }
+
+      // Gender
+      if (filters.gender !== 'all' && m.gender !== filters.gender) {
+        return false;
+      }
+
+      // Department
+      if (filters.department !== 'all' && m.department !== filters.department) {
+        return false;
+      }
+
+      // Unit
+      if (filters.unit !== 'all' && m.unit !== filters.unit) {
+        return false;
+      }
+
+      // Membership Status
+      if (filters.membershipStatus !== 'all' && m.membershipStatus !== filters.membershipStatus) {
+        return false;
+      }
+
+      // Baptism Status
+      if (filters.baptismStatus !== 'all' && m.baptismStatus !== filters.baptismStatus) {
+        return false;
+      }
+
+      // Marital Status
+      if (filters.maritalStatus !== 'all' && m.maritalStatus !== filters.maritalStatus) {
+        return false;
+      }
+
+      // Age Range
+      if (filters.ageRange !== 'all' && m.dateOfBirth) {
+        const age = calculateAge(m.dateOfBirth);
+        if (filters.ageRange === '0-17' && age > 17) return false;
+        if (filters.ageRange === '18-35' && (age < 18 || age > 35)) return false;
+        if (filters.ageRange === '36-50' && (age < 36 || age > 50)) return false;
+        if (filters.ageRange === '51-65' && (age < 51 || age > 65)) return false;
+        if (filters.ageRange === '66+' && age < 66) return false;
+      }
+
+      return true;
+    }).sort((a, b) => {
+      let valA: string | number = '';
+      let valB: string | number = '';
+
+      switch (filters.sortBy) {
+        case 'fullName':
+          valA = a.fullName.toLowerCase();
+          valB = b.fullName.toLowerCase();
+          break;
+        case 'memberId':
+          valA = a.memberId.toLowerCase();
+          valB = b.memberId.toLowerCase();
+          break;
+        case 'dateJoined':
+          valA = a.dateJoined || '';
+          valB = b.dateJoined || '';
+          break;
+        case 'dateOfBirth':
+          valA = a.dateOfBirth || '';
+          valB = b.dateOfBirth || '';
+          break;
+        case 'createdAt':
+          valA = a.createdAt;
+          valB = b.createdAt;
+          break;
+        default:
+          valA = a.fullName.toLowerCase();
+          valB = b.fullName.toLowerCase();
+      }
+
+      if (valA < valB) return filters.sortDirection === 'asc' ? -1 : 1;
+      if (valA > valB) return filters.sortDirection === 'asc' ? 1 : -1;
+      return 0;
+    });
+  }, [activeMembers, filters]);
+
+  const resetFilters = () => {
+    setFilters(defaultFilters);
+  };
+
+  // Actions
+  const addNewMember = async (
+    data: Omit<Member, 'id' | 'createdAt' | 'updatedAt' | 'isDeleted'>
+  ): Promise<Member> => {
+    const adminUid = adminProfile?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || 'Administrator';
+    const created = await createMember(data, adminUid, adminName);
+    
+    // Immediately update local state optimistically
+    setAllMembers((prev) => {
+      const filtered = prev.filter((m) => m.id !== created.id && m.memberId !== created.memberId);
+      return [created, ...filtered];
+    });
+
+    showToast('success', `Member ${created.fullName} (${created.memberId}) successfully registered!`);
+    return created;
+  };
+
+  const editMember = async (memberId: string, updates: Partial<Member>): Promise<Member> => {
+    const adminUid = adminProfile?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || 'Administrator';
+    const updated = await updateMember(memberId, updates, adminUid, adminName);
+
+    // Immediately update local state optimistically
+    setAllMembers((prev) => {
+      const exists = prev.some((m) => m.id === updated.id || m.memberId === updated.memberId);
+      if (exists) {
+        return prev.map((m) => (m.id === updated.id || m.memberId === updated.memberId ? updated : m));
+      }
+      return [updated, ...prev];
+    });
+
+    showToast('success', `Profile for ${updated.fullName} updated successfully.`);
+    return updated;
+  };
+
+  const removeMember = async (memberId: string): Promise<void> => {
+    const adminUid = adminProfile?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || 'Administrator';
+    await softDeleteMember(memberId, adminUid, adminName);
+
+    setAllMembers((prev) =>
+      prev.map((m) =>
+        m.id === memberId || m.memberId === memberId
+          ? { ...m, isDeleted: true, deletedAt: new Date().toISOString(), deletedBy: adminName }
+          : m
+      )
+    );
+
+    showToast('info', `Member record moved to archive (soft-deleted).`);
+  };
+
+  const restoreDeletedMember = async (memberId: string): Promise<void> => {
+    const adminUid = adminProfile?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || 'Administrator';
+    await restoreMember(memberId, adminUid, adminName);
+
+    setAllMembers((prev) =>
+      prev.map((m) =>
+        m.id === memberId || m.memberId === memberId
+          ? { ...m, isDeleted: false, deletedAt: null, deletedBy: null, updatedAt: new Date().toISOString() }
+          : m
+      )
+    );
+
+    showToast('success', `Member record successfully restored.`);
+  };
+
+  const permanentlyDeleteMember = async (memberId: string): Promise<void> => {
+    const adminUid = adminProfile?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || 'Administrator';
+    await hardDeleteMember(memberId, adminUid, adminName);
+
+    setAllMembers((prev) => prev.filter((m) => m.id !== memberId && m.memberId !== memberId));
+
+    showToast('warning', `Member record permanently deleted.`);
+  };
+
+  const importSpreadsheetData = async (): Promise<{ importedCount: number; updatedCount: number }> => {
+    const adminUid = adminProfile?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || 'Administrator';
+    const result = await importSpreadsheetResponses(adminUid, adminName);
+    
+    // Refresh members from cache
+    const latest = getCachedMembers();
+    setAllMembers(latest);
+
+    showToast('success', `Spreadsheet import complete: ${result.importedCount} new members added, ${result.updatedCount} existing updated.`);
+    return result;
+  };
+
+  const saveSettings = async (updates: Partial<ChurchSettings>): Promise<void> => {
+    const updated = await updateChurchSettings(updates);
+    setSettings(updated);
+    showToast('success', 'Church administration settings updated.');
+  };
+
+  const getNextId = async (): Promise<string> => {
+    return await generateNextMemberId();
+  };
+
+  return (
+    <ChurchContext.Provider
+      value={{
+        members: activeMembers,
+        deletedMembers,
+        loading,
+        settings,
+        filters,
+        setFilters,
+        resetFilters,
+        filteredMembers,
+        stats,
+        birthdaysToday,
+        birthdaysThisWeek,
+        birthdaysThisMonth,
+        allUpcomingBirthdays,
+        addNewMember,
+        editMember,
+        removeMember,
+        restoreDeletedMember,
+        permanentlyDeleteMember,
+        importSpreadsheetData,
+        saveSettings,
+        saveChurchSettings: saveSettings,
+        getNextId,
+        toasts,
+        showToast,
+        removeToast
+      }}
+    >
+      {children}
+    </ChurchContext.Provider>
+  );
+};
+
+export const useChurch = (): ChurchContextType => {
+  const context = useContext(ChurchContext);
+  if (!context) {
+    throw new Error('useChurch must be used within a ChurchProvider');
+  }
+  return context;
+};

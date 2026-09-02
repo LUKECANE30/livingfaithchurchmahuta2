@@ -1,0 +1,104 @@
+{
+  "entities": {
+    "Member": {
+      "title": "Church Member",
+      "description": "Church member profile record",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string", "description": "Unique Member identifier (e.g. CH-000001)" },
+        "fullName": { "type": "string", "description": "Full name of the church member" },
+        "phoneNumber": { "type": "string", "description": "Primary contact phone number" },
+        "dateOfBirth": { "type": "string", "description": "Date of birth in YYYY-MM-DD format" },
+        "gender": { "type": "string", "enum": ["Male", "Female", "Other"], "description": "Gender" },
+        "email": { "type": "string", "description": "Email address" },
+        "address": { "type": "string", "description": "Residential address" },
+        "department": { "type": "string", "description": "Church ministry or department" },
+        "unit": { "type": "string", "description": "Cell group or service unit" },
+        "membershipStatus": { "type": "string", "enum": ["Active", "Inactive", "Probation", "Transferred"], "description": "Membership status" },
+        "baptismStatus": { "type": "string", "enum": ["Baptized", "Not Baptized", "In Progress"], "description": "Water/Holy Ghost baptism status" },
+        "maritalStatus": { "type": "string", "enum": ["Single", "Married", "Widowed", "Divorced"], "description": "Marital status" },
+        "dateJoined": { "type": "string", "description": "Date member joined church" },
+        "emergencyContact": { "type": "string", "description": "Emergency contact name" },
+        "emergencyContactPhone": { "type": "string", "description": "Emergency contact phone" },
+        "photoURL": { "type": "string", "description": "URL of the uploaded profile photo in Storage" },
+        "photoPath": { "type": "string", "description": "Firebase Storage path of photo" },
+        "notes": { "type": "string", "description": "Pastoral or administrative notes" },
+        "isDeleted": { "type": "boolean", "description": "Soft deletion flag" },
+        "deletedAt": { "type": "string", "description": "Timestamp of soft delete" },
+        "deletedBy": { "type": "string", "description": "Admin UID who soft-deleted the record" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" },
+        "updatedAt": { "type": "string", "description": "Last updated timestamp" },
+        "createdBy": { "type": "string", "description": "Admin UID who created the record" },
+        "updatedBy": { "type": "string", "description": "Admin UID who updated the record" }
+      },
+      "required": ["memberId", "fullName", "phoneNumber", "dateOfBirth", "isDeleted"]
+    },
+    "AdminUser": {
+      "title": "Admin User",
+      "description": "Authorized administrator user profile",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "role": { "type": "string", "enum": ["super_admin", "admin"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string" },
+        "lastLogin": { "type": "string" }
+      },
+      "required": ["uid", "email", "role"]
+    },
+    "ChurchSettings": {
+      "title": "Church Settings",
+      "description": "Church configuration and branding metadata",
+      "type": "object",
+      "properties": {
+        "churchName": { "type": "string" },
+        "memberIdPrefix": { "type": "string" },
+        "logoUrl": { "type": "string" },
+        "address": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "email": { "type": "string" },
+        "primaryColor": { "type": "string" },
+        "secondaryColor": { "type": "string" },
+        "departments": { "type": "array", "items": { "type": "string" } },
+        "units": { "type": "array", "items": { "type": "string" } },
+        "nextSequenceNumber": { "type": "number" }
+      },
+      "required": ["churchName", "memberIdPrefix"]
+    },
+    "AuditLog": {
+      "title": "Audit Log",
+      "description": "Audit record of administrative actions",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "performedBy": { "type": "string" },
+        "performedByName": { "type": "string" },
+        "targetId": { "type": "string" },
+        "targetType": { "type": "string" },
+        "description": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["action", "performedBy", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/members/{memberDocId}": {
+      "schema": "Member",
+      "description": "Member profile documents"
+    },
+    "/adminUsers/{adminUserId}": {
+      "schema": "AdminUser",
+      "description": "Administrator profiles and roles"
+    },
+    "/churchSettings/{settingDocId}": {
+      "schema": "ChurchSettings",
+      "description": "Church administration settings"
+    },
+    "/auditLogs/{logDocId}": {
+      "schema": "AuditLog",
+      "description": "Audit logs of administrative actions"
+    }
+  }
+}
