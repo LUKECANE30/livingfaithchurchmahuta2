@@ -17,7 +17,12 @@ import {
   WifiOff,
   AlertTriangle,
   Clock,
-  KeyRound
+  KeyRound,
+  Copy,
+  Check,
+  ExternalLink,
+  HelpCircle,
+  Info
 } from 'lucide-react';
 
 export const LoginView: React.FC = () => {
@@ -39,6 +44,21 @@ export const LoginView: React.FC = () => {
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [googleLoading, setGoogleLoading] = useState<boolean>(false);
+  const [showDomainHelp, setShowDomainHelp] = useState<boolean>(false);
+  const [copiedDomain, setCopiedDomain] = useState<string | null>(null);
+  const [domainErrorMsg, setDomainErrorMsg] = useState<string | null>(null);
+
+  const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
+  const firebaseProjectId = 'gen-lang-client-0826923345';
+
+  const copyToClipboard = (text: string) => {
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(text);
+      setCopiedDomain(text);
+      showToast('info', `Copied "${text}" to clipboard.`);
+      setTimeout(() => setCopiedDomain(null), 3000);
+    }
+  };
 
   // Rate Limiting & Brute Force Lockout for email login
   const lockoutIdentifier = email.trim() ? email.trim() : 'admin_login';
@@ -54,6 +74,7 @@ export const LoginView: React.FC = () => {
 
   const handleGoogleAuth = async () => {
     setGoogleLoading(true);
+    setDomainErrorMsg(null);
     try {
       await loginWithGoogle();
       onSuccess();
@@ -61,6 +82,14 @@ export const LoginView: React.FC = () => {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Google authentication failed.';
       showToast('error', msg);
+      if (
+        msg.toLowerCase().includes('authorized domain') ||
+        msg.toLowerCase().includes('unauthorized-domain') ||
+        msg.toLowerCase().includes('unauthorized')
+      ) {
+        setDomainErrorMsg(msg);
+        setShowDomainHelp(true);
+      }
     } finally {
       setGoogleLoading(false);
     }
@@ -284,6 +313,116 @@ export const LoginView: React.FC = () => {
                 </>
               )}
             </button>
+
+            <div className="flex items-center justify-between mt-2 px-1">
+              <button
+                type="button"
+                onClick={() => setShowDomainHelp(!showDomainHelp)}
+                className="text-[11px] text-slate-500 hover:text-red-700 flex items-center gap-1 font-semibold transition-colors"
+              >
+                <HelpCircle className="w-3.5 h-3.5 text-slate-400" />
+                <span>{showDomainHelp ? 'Hide Authorized Domain info' : 'Need help with Firebase Authorized Domain?'}</span>
+              </button>
+            </div>
+
+            {/* Firebase Authorized Domain Helper Card */}
+            {showDomainHelp && (
+              <div className="mt-3 p-4 rounded-2xl bg-slate-900 text-white border border-slate-800 text-xs space-y-3 animate-fade-in shadow-xl">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Info className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="font-black text-amber-300 uppercase tracking-wider text-[11px]">
+                      Firebase Authorized Domain Configuration
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDomainHelp(false)}
+                    className="text-slate-400 hover:text-white text-xs font-bold"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {domainErrorMsg && (
+                  <p className="text-red-300 text-[11px] bg-red-950/60 p-2 rounded-lg border border-red-800/60">
+                    {domainErrorMsg}
+                  </p>
+                )}
+
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Google Sign-In requires your app domain to be added under <strong>Authentication &gt; Settings &gt; Authorized domains</strong> in Firebase Console.
+                </p>
+
+                <div className="space-y-2">
+                  <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[10px] uppercase font-bold text-slate-400">Current App Domain</span>
+                      <button
+                        type="button"
+                        onClick={() => copyToClipboard(currentHostname)}
+                        className="text-[11px] font-bold text-amber-400 hover:text-amber-300 flex items-center gap-1"
+                      >
+                        {copiedDomain === currentHostname ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedDomain === currentHostname ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <code className="text-[11px] font-mono text-emerald-300 block break-all select-all">
+                      {currentHostname || 'ais-dev-liarmyulkwt6iueswvolxu-1209063062.europe-west2.run.app'}
+                    </code>
+                  </div>
+
+                  <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[10px] uppercase font-bold text-slate-400">Shared / Preview App Domain</span>
+                      <button
+                        type="button"
+                        onClick={() => copyToClipboard('ais-pre-liarmyulkwt6iueswvolxu-1209063062.europe-west2.run.app')}
+                        className="text-[11px] font-bold text-amber-400 hover:text-amber-300 flex items-center gap-1"
+                      >
+                        {copiedDomain === 'ais-pre-liarmyulkwt6iueswvolxu-1209063062.europe-west2.run.app' ? (
+                          <Check className="w-3 h-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedDomain === 'ais-pre-liarmyulkwt6iueswvolxu-1209063062.europe-west2.run.app' ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                    <code className="text-[11px] font-mono text-emerald-300 block break-all select-all">
+                      ais-pre-liarmyulkwt6iueswvolxu-1209063062.europe-west2.run.app
+                    </code>
+                  </div>
+                </div>
+
+                <div className="pt-1 space-y-2 border-t border-slate-800 text-[11px]">
+                  <p className="text-slate-300">
+                    <strong>Missing Permission?</strong> In Google Cloud IAM, your Google account needs the <strong>Firebase Authentication Admin</strong> or <strong>Editor/Owner</strong> role on project <code className="text-amber-300 font-mono">{firebaseProjectId}</code>.
+                  </p>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <a
+                      href={`https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] flex items-center gap-1.5 transition-colors shadow-xs"
+                    >
+                      <span>Open Firebase Authorized Domains</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+
+                    <a
+                      href={`https://console.cloud.google.com/iam-admin/iam?project=${firebaseProjectId}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-[11px] flex items-center gap-1.5 transition-colors"
+                    >
+                      <span>Google Cloud IAM Roles</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="relative flex items-center justify-center my-4">
               <div className="border-t border-slate-200 w-full" />
