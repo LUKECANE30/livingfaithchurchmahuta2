@@ -93,7 +93,7 @@ export const MemberForm: React.FC<MemberFormProps> = ({
     let initialEmail = '';
     let initialAddress = '';
     let initialDept = settings.departments[0] || '';
-    let initialUnit = settings.units[0] || '';
+    let initialUnit = '';
     let initialMembership: MembershipStatus = 'Active';
     let initialBaptism: BaptismStatus = 'Baptized';
     let initialMarital: MaritalStatus = 'Single';
@@ -113,7 +113,7 @@ export const MemberForm: React.FC<MemberFormProps> = ({
       initialEmail = existingMember.email || '';
       initialAddress = existingMember.address || '';
       initialDept = existingMember.department || settings.departments[0] || '';
-      initialUnit = existingMember.unit || settings.units[0] || '';
+      initialUnit = existingMember.unit || '';
       initialMembership = existingMember.membershipStatus || 'Active';
       initialBaptism = existingMember.baptismStatus || 'Baptized';
       initialMarital = existingMember.maritalStatus || 'Single';
@@ -289,7 +289,7 @@ export const MemberForm: React.FC<MemberFormProps> = ({
       setEmail(existingMember.email || '');
       setAddress(existingMember.address || '');
       setDepartment(existingMember.department || settings.departments[0] || '');
-      setUnit(existingMember.unit || settings.units[0] || '');
+      setUnit(existingMember.unit || '');
       setMembershipStatus(existingMember.membershipStatus || 'Active');
       setBaptismStatus(existingMember.baptismStatus || 'Baptized');
       setMaritalStatus(existingMember.maritalStatus || 'Single');
@@ -308,7 +308,7 @@ export const MemberForm: React.FC<MemberFormProps> = ({
       setEmail('');
       setAddress('');
       if (settings.departments.length > 0) setDepartment(settings.departments[0]);
-      if (settings.units.length > 0) setUnit(settings.units[0]);
+      setUnit('');
       setMembershipStatus('Active');
       setBaptismStatus('Baptized');
       setMaritalStatus('Single');
@@ -804,22 +804,30 @@ export const MemberForm: React.FC<MemberFormProps> = ({
 
               {/* WSF Cell Fellowship */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  WSF Cell Fellowship (Winners Satellite Fellowship)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-bold text-slate-700">
+                    WSF Cell Fellowship (Winners Satellite Fellowship)
+                  </label>
+                  <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                    Manual Assignment
+                  </span>
+                </div>
                 <select
                   id="member-form-unit"
                   value={unit}
                   onChange={(e) => setUnit(e.target.value)}
                   className="w-full text-sm rounded-xl p-2.5 border border-slate-300 bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-red-600 font-medium"
                 >
-                  <option value="">-- Select WSF Cell Fellowship Center --</option>
+                  <option value="">-- Unassigned (Select WSF Center Manually) --</option>
                   {settings.units.map((u) => (
                     <option key={u} value={u}>
-                      {u}
+                      {u} Center
                     </option>
                   ))}
                 </select>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  WSF is assigned manually by the member or Super Admin based on member residential location.
+                </p>
               </div>
 
               {/* Membership Status */}

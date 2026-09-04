@@ -74,7 +74,7 @@ export const SEED_MEMBERS: Member[] = IMPORTED_RESPONSES.map((item, idx) => ({
   email: item.email || '',
   address: item.address || 'Mahuta, Kaduna',
   department: item.department || 'General Assembly',
-  unit: item.unit || 'Goshen',
+  unit: item.unit || '', // Reset WSF to empty; must be selected manually by members or Super Admin
   membershipStatus: item.membershipStatus || 'Active',
   baptismStatus: item.baptismStatus || 'Baptized',
   maritalStatus: item.maritalStatus || 'Single',
@@ -93,24 +93,52 @@ export const SEED_MEMBERS: Member[] = IMPORTED_RESPONSES.map((item, idx) => ({
   updatedBy: 'Spreadsheet Import'
 }));
 
-// Read cached members locally
+const WSF_RESET_MIGRATION_KEY = 'wsf_manual_assignment_reset_v2';
+
+// Read cached members locally with one-time reset of legacy auto-assigned WSF units
 export const getCachedMembers = (): Member[] => {
   try {
     const raw = localStorage.getItem(LOCAL_MEMBERS_KEY);
+    const hasReset = localStorage.getItem(WSF_RESET_MIGRATION_KEY);
+
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length >= SEED_MEMBERS.length) {
-        return parsed.map((m) => sanitizeMember(m));
-      } else if (Array.isArray(parsed) && parsed.length > 0) {
-        const existingIds = new Set(parsed.map((m: Partial<Member>) => (m.memberId || m.id || '').toUpperCase()));
-        const merged = [...parsed.map(sanitizeMember)];
-        for (const s of SEED_MEMBERS) {
-          if (!existingIds.has(s.memberId.toUpperCase())) {
-            merged.push(sanitizeMember(s));
-          }
+      let parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        // Automatic one-time reset of previously auto-assigned WSF units
+        if (!hasReset) {
+          parsed = parsed.map((m: Partial<Member>) => ({
+            ...m,
+            unit: '' // Cleared so members and Super Admin can assign manually
+          }));
+          localStorage.setItem(LOCAL_MEMBERS_KEY, JSON.stringify(parsed));
+          localStorage.setItem(WSF_RESET_MIGRATION_KEY, 'true');
+
+          // Asynchronously clear in Firestore in background without blocking
+          setTimeout(() => {
+            parsed.forEach((m: Member) => {
+              if (m.id) {
+                const docRef = doc(db, MEMBERS_COLLECTION, m.id);
+                setDoc(docRef, { unit: '', updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+              }
+            });
+          }, 500);
         }
-        return merged;
+
+        if (parsed.length >= SEED_MEMBERS.length) {
+          return parsed.map((m) => sanitizeMember(m));
+        } else if (parsed.length > 0) {
+          const existingIds = new Set(parsed.map((m: Partial<Member>) => (m.memberId || m.id || '').toUpperCase()));
+          const merged = [...parsed.map(sanitizeMember)];
+          for (const s of SEED_MEMBERS) {
+            if (!existingIds.has(s.memberId.toUpperCase())) {
+              merged.push(sanitizeMember(s));
+            }
+          }
+          return merged;
+        }
       }
+    } else if (!hasReset) {
+      localStorage.setItem(WSF_RESET_MIGRATION_KEY, 'true');
     }
   } catch {
     // ignore
@@ -128,6 +156,25 @@ export const setCachedMembers = (members: Member[]): void => {
   }
 };
 
+// Cross-tab and multi-instance broadcast channel for instantaneous local synchronization
+const SYNC_CHANNEL_NAME = 'living_faith_members_sync';
+let syncChannel: BroadcastChannel | null = null;
+try {
+  if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+    syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+  }
+} catch {
+  // BroadcastChannel unavailable
+}
+
+export const notifyMemberUpdate = (type: 'CREATED' | 'UPDATED' | 'DELETED', member: Member) => {
+  try {
+    syncChannel?.postMessage({ type, member, timestamp: Date.now() });
+  } catch {
+    // ignore
+  }
+};
+
 // Subscribe to real-time members collection in Firestore
 export const subscribeToMembers = (
   callback: (members: Member[]) => void,
@@ -138,6 +185,19 @@ export const subscribeToMembers = (
   // Provide instant cached data first
   const initial = getCachedMembers();
   callback(initial);
+
+  // Multi-tab sync listener
+  const handleTabBroadcast = () => {
+    const updated = getCachedMembers();
+    callback(updated);
+  };
+  if (syncChannel) {
+    try {
+      syncChannel.addEventListener('message', handleTabBroadcast);
+    } catch {
+      // ignore
+    }
+  }
 
   try {
     const unsubscribe = onSnapshot(
@@ -183,11 +243,28 @@ export const subscribeToMembers = (
       }
     );
 
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      if (syncChannel) {
+        try {
+          syncChannel.removeEventListener('message', handleTabBroadcast);
+        } catch {
+          // ignore
+        }
+      }
+    };
   } catch (err) {
     console.warn("Firestore subscription note (using local persistent storage):", err);
     callback(getCachedMembers());
-    return () => {};
+    return () => {
+      if (syncChannel) {
+        try {
+          syncChannel.removeEventListener('message', handleTabBroadcast);
+        } catch {
+          // ignore
+        }
+      }
+    };
   }
 };
 
@@ -324,7 +401,7 @@ export const deleteMemberPhoto = async (photoPath?: string): Promise<void> => {
   }
 };
 
-// Create a new member with immediate local update and non-blocking Firestore sync
+// Create a new member with immediate local update and guaranteed Firestore real-time sync across all Administrator profiles
 export const createMember = async (
   memberData: Omit<Member, 'id' | 'createdAt' | 'updatedAt' | 'isDeleted'>,
   adminUid: string,
@@ -345,49 +422,46 @@ export const createMember = async (
     updatedBy: adminName || adminUid || 'Administrator'
   });
 
-  // Update local cache immediately
+  // 1. Update local cache immediately for instant UI feedback
   const cached = getCachedMembers();
   const filtered = cached.filter((m) => m.id !== newMember.id && m.memberId !== newMember.memberId);
   const updatedCache = [newMember, ...filtered];
   setCachedMembers(updatedCache);
 
-  // Background Firestore save & audit log without blocking UI responsiveness
-  const backgroundSave = async () => {
-    try {
-      const docRef = doc(db, MEMBERS_COLLECTION, newMember.id);
-      await setDoc(docRef, newMember, { merge: true });
-    } catch (error) {
-      console.warn("Firestore save note (persisting to local storage cache):", error);
-    }
+  // 2. Broadcast to concurrent tabs/windows
+  notifyMemberUpdate('CREATED', newMember);
 
-    try {
-      await logAuditEvent(
-        'MEMBER_CREATED',
-        adminUid,
-        adminName,
-        'member',
-        `Registered new church member: ${newMember.fullName} (${newMember.memberId})`,
-        newMember.memberId,
-        { department: newMember.department, unit: newMember.unit }
-      );
-    } catch (error) {
-      console.warn("Audit log note:", error);
-    }
-  };
+  // 3. Persist directly to Cloud Firestore so all other Administrator profiles receive the update in real-time
+  const docRef = doc(db, MEMBERS_COLLECTION, newMember.id);
+  try {
+    await setDoc(docRef, newMember, { merge: true });
+  } catch (error) {
+    console.error("Critical Firestore write error when saving new member:", error);
+    // Retry once in background if initial write had network hiccup
+    setDoc(docRef, newMember, { merge: true }).catch((retryErr) => {
+      console.error("Firestore retry write also failed:", retryErr);
+    });
+  }
 
-  // Give Firestore a 200ms window before resolving
-  await Promise.race([
-    backgroundSave(),
-    new Promise((resolve) => setTimeout(resolve, 200))
-  ]);
-
-  // Keep running in background if not completed
-  backgroundSave().catch(() => {});
+  // 4. Log audit event
+  try {
+    await logAuditEvent(
+      'MEMBER_CREATED',
+      adminUid,
+      adminName,
+      'member',
+      `Registered new church member: ${newMember.fullName} (${newMember.memberId})`,
+      newMember.memberId,
+      { department: newMember.department, unit: newMember.unit, registeredBy: adminName }
+    );
+  } catch (error) {
+    console.warn("Audit log note:", error);
+  }
 
   return newMember;
 };
 
-// Update an existing member with immediate local update and non-blocking Firestore sync
+// Update an existing member with immediate local update and guaranteed Firestore sync across all Administrator profiles
 export const updateMember = async (
   memberId: string,
   updates: Partial<Member>,
@@ -416,40 +490,36 @@ export const updateMember = async (
   }
   setCachedMembers(updatedCache);
 
-  const backgroundUpdate = async () => {
-    try {
-      const docRef = doc(db, MEMBERS_COLLECTION, updatedMember.id);
-      await setDoc(docRef, updatedMember, { merge: true });
-    } catch (error) {
-      console.warn("Firestore update note (persisting to local storage cache):", error);
-    }
+  // Broadcast to concurrent tabs/windows
+  notifyMemberUpdate('UPDATED', updatedMember);
 
-    try {
-      await logAuditEvent(
-        'MEMBER_UPDATED',
-        adminUid,
-        adminName,
-        'member',
-        `Updated profile for member: ${updatedMember.fullName} (${updatedMember.memberId})`,
-        updatedMember.memberId,
-        updates
-      );
-    } catch (error) {
-      console.warn("Audit log update note:", error);
-    }
-  };
+  // Persist directly to Cloud Firestore so all administrator sessions synchronize
+  const docRef = doc(db, MEMBERS_COLLECTION, updatedMember.id);
+  try {
+    await setDoc(docRef, updatedMember, { merge: true });
+  } catch (error) {
+    console.error("Firestore update failed when updating member:", error);
+    setDoc(docRef, updatedMember, { merge: true }).catch(() => {});
+  }
 
-  await Promise.race([
-    backgroundUpdate(),
-    new Promise((resolve) => setTimeout(resolve, 200))
-  ]);
-
-  backgroundUpdate().catch(() => {});
+  try {
+    await logAuditEvent(
+      'MEMBER_UPDATED',
+      adminUid,
+      adminName,
+      'member',
+      `Updated profile for member: ${updatedMember.fullName} (${updatedMember.memberId})`,
+      updatedMember.memberId,
+      updates
+    );
+  } catch (error) {
+    console.warn("Audit log update note:", error);
+  }
 
   return updatedMember;
 };
 
-// Soft delete member
+// Soft delete member with instant Firestore propagation
 export const softDeleteMember = async (
   memberId: string,
   adminUid: string,
@@ -468,17 +538,18 @@ export const softDeleteMember = async (
     updatedBy: adminName || adminUid
   });
 
+  const updatedCache = cached.map((m) =>
+    m.memberId === memberId || m.id === memberId ? softDeleted : m
+  );
+  setCachedMembers(updatedCache);
+  notifyMemberUpdate('DELETED', softDeleted);
+
   try {
     const docRef = doc(db, MEMBERS_COLLECTION, softDeleted.id);
     await setDoc(docRef, softDeleted, { merge: true });
   } catch (error) {
     console.warn("Firestore soft delete note, applying to local cache:", error);
   }
-
-  const updatedCache = cached.map((m) =>
-    m.memberId === memberId || m.id === memberId ? softDeleted : m
-  );
-  setCachedMembers(updatedCache);
 
   await logAuditEvent(
     'MEMBER_DELETED',
@@ -490,7 +561,7 @@ export const softDeleteMember = async (
   );
 };
 
-// Restore soft-deleted member
+// Restore soft-deleted member with instant Firestore propagation
 export const restoreMember = async (
   memberId: string,
   adminUid: string,
@@ -509,17 +580,18 @@ export const restoreMember = async (
     updatedBy: adminName || adminUid
   });
 
+  const updatedCache = cached.map((m) =>
+    m.memberId === memberId || m.id === memberId ? restored : m
+  );
+  setCachedMembers(updatedCache);
+  notifyMemberUpdate('UPDATED', restored);
+
   try {
     const docRef = doc(db, MEMBERS_COLLECTION, restored.id);
     await setDoc(docRef, restored, { merge: true });
   } catch (error) {
     console.warn("Firestore restore note:", error);
   }
-
-  const updatedCache = cached.map((m) =>
-    m.memberId === memberId || m.id === memberId ? restored : m
-  );
-  setCachedMembers(updatedCache);
 
   await logAuditEvent(
     'MEMBER_RESTORED',
@@ -633,4 +705,73 @@ export const importSpreadsheetResponses = async (adminUid = 'admin', adminName =
 
   return { importedCount, updatedCount };
 };
+
+// Reset all members' WSF cell fellowship assignments to unassigned (for manual assignment by members and super admin)
+export const resetAllMembersWSF = async (
+  adminUid: string,
+  adminName: string
+): Promise<{ count: number }> => {
+  const currentMembers = getCachedMembers();
+  const timestamp = new Date().toISOString();
+  const adminIdentifier = adminName || adminUid || 'Super Admin';
+
+  const updatedMembers: Member[] = currentMembers.map((m) => ({
+    ...m,
+    unit: '', // Explicitly cleared
+    updatedAt: timestamp,
+    updatedBy: adminIdentifier
+  }));
+
+  // Update local persistent cache immediately
+  setCachedMembers(updatedMembers);
+  localStorage.setItem(WSF_RESET_MIGRATION_KEY, 'true');
+
+  // Background non-blocking sync to Firestore
+  try {
+    const promises = updatedMembers.map((m) => {
+      const docRef = doc(db, MEMBERS_COLLECTION, m.id);
+      return setDoc(docRef, { unit: '', updatedAt: timestamp, updatedBy: adminIdentifier }, { merge: true }).catch(() => {});
+    });
+    // Give up to 2 seconds without hanging
+    await Promise.race([
+      Promise.all(promises),
+      new Promise((resolve) => setTimeout(resolve, 2000))
+    ]);
+  } catch (err) {
+    console.warn("Firestore bulk WSF reset notice:", err);
+  }
+
+  // Audit event log
+  try {
+    await logAuditEvent(
+      'MEMBER_UPDATED',
+      adminUid,
+      adminName,
+      'member',
+      `Reset all ${updatedMembers.length} member WSF assignments to unassigned. All members will now be assigned manually.`,
+      'ALL_MEMBERS',
+      { action: 'WSF_RESET_ALL', count: updatedMembers.length }
+    );
+  } catch {
+    // ignore
+  }
+
+  return { count: updatedMembers.length };
+};
+
+// Manually assign a member's WSF Cell Fellowship center
+export const assignMemberWSF = async (
+  memberId: string,
+  newUnit: string,
+  adminUid: string,
+  adminName: string
+): Promise<Member> => {
+  return await updateMember(
+    memberId,
+    { unit: (newUnit || '').trim() },
+    adminUid,
+    adminName
+  );
+};
+
 

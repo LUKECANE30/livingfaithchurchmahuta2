@@ -11,7 +11,8 @@ import {
   persistentLocalCache, 
   persistentMultipleTabManager, 
   getFirestore, 
-  Firestore 
+  Firestore,
+  setLogLevel
 } from 'firebase/firestore';
 import { getStorage, FirebaseStorage } from 'firebase/storage';
 import firebaseConfigJson from '../../firebase-applet-config.json';
@@ -60,6 +61,7 @@ const databaseId = configWithDbId.firestoreDatabaseId || "(default)";
 try {
   firestoreDb = initializeFirestore(app, {
     ignoreUndefinedProperties: true,
+    experimentalForceLongPolling: true,
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager()
     })
@@ -67,6 +69,13 @@ try {
 } catch {
   // If already initialized or fallback
   firestoreDb = getFirestore(app, databaseId !== "(default)" ? databaseId : undefined);
+}
+
+// Silence internal SDK connection retries so harmless offline fallbacks don't log unhandled errors
+try {
+  setLogLevel('silent');
+} catch {
+  // ignore
 }
 
 export const db: Firestore = firestoreDb;

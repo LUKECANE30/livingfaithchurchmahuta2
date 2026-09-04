@@ -10,7 +10,9 @@ import {
   generateNextMemberId, 
   checkForDuplicates,
   importSpreadsheetResponses,
-  getCachedMembers
+  getCachedMembers,
+  resetAllMembersWSF,
+  assignMemberWSF
 } from '../services/memberService';
 import { getChurchSettings, updateChurchSettings, DEFAULT_CHURCH_SETTINGS } from '../services/settingsService';
 import { useAuth } from './AuthContext';
@@ -50,9 +52,16 @@ interface ChurchContextType {
     newMembersThisMonth: number;
     ageDistribution: Record<string, number>;
     departmentDistribution: Record<string, number>;
+    unitDistribution: Record<string, number>;
     statusDistribution: Record<string, number>;
     genderDistribution: Record<string, number>;
+    unassignedWsf: number;
+    assignedWsf: number;
+    unassignedDepartment: number;
+    assignedDepartment: number;
   };
+  allDepartments: string[];
+  allUnits: string[];
   // Birthday collections
   birthdaysToday: BirthdayMember[];
   birthdaysThisWeek: BirthdayMember[];
@@ -65,6 +74,8 @@ interface ChurchContextType {
   restoreDeletedMember: (memberId: string) => Promise<void>;
   permanentlyDeleteMember: (memberId: string) => Promise<void>;
   importSpreadsheetData: () => Promise<{ importedCount: number; updatedCount: number }>;
+  resetAllWSFAssignments: () => Promise<{ count: number }>;
+  assignMemberWSFUnit: (memberId: string, unit: string) => Promise<Member>;
   saveSettings: (updates: Partial<ChurchSettings>) => Promise<void>;
   saveChurchSettings: (updates: Partial<ChurchSettings>) => Promise<void>;
   getNextId: () => Promise<string>;
@@ -245,6 +256,34 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   }, [activeMembers]);
 
+  // Dynamically compute all unique departments from settings + active member profiles
+  const allDepartments = useMemo(() => {
+    const deptSet = new Set<string>();
+    (settings.departments || []).forEach((d) => {
+      if (d && d.trim()) deptSet.add(d.trim());
+    });
+    activeMembers.forEach((m) => {
+      if (m.department && m.department.trim()) {
+        deptSet.add(m.department.trim());
+      }
+    });
+    return Array.from(deptSet).sort((a, b) => a.localeCompare(b));
+  }, [settings.departments, activeMembers]);
+
+  // Dynamically compute all unique WSF units from settings + active member profiles
+  const allUnits = useMemo(() => {
+    const unitSet = new Set<string>();
+    (settings.units || []).forEach((u) => {
+      if (u && u.trim()) unitSet.add(u.trim());
+    });
+    activeMembers.forEach((m) => {
+      if (m.unit && m.unit.trim() && m.unit.trim().toLowerCase() !== 'unassigned') {
+        unitSet.add(m.unit.trim());
+      }
+    });
+    return Array.from(unitSet).sort((a, b) => a.localeCompare(b));
+  }, [settings.units, activeMembers]);
+
   // Compute Statistics
   const stats = useMemo(() => {
     const total = activeMembers.length;
@@ -269,8 +308,13 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const deptCounts: Record<string, number> = {};
+    const unitCounts: Record<string, number> = {};
     const statusCounts: Record<string, number> = {};
     const genderCounts: Record<string, number> = { Male: 0, Female: 0, Other: 0 };
+    let unassignedWsfCount = 0;
+    let assignedWsfCount = 0;
+    let unassignedDeptCount = 0;
+    let assignedDeptCount = 0;
 
     for (const m of activeMembers) {
       if (m.gender === 'Male') {
@@ -297,6 +341,16 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         baptized++;
       }
 
+      // WSF Cell Fellowship status & unit distribution
+      const rawUnit = (m.unit || '').trim();
+      if (rawUnit !== '' && rawUnit.toLowerCase() !== 'unassigned') {
+        assignedWsfCount++;
+        unitCounts[rawUnit] = (unitCounts[rawUnit] || 0) + 1;
+      } else {
+        unassignedWsfCount++;
+        unitCounts['Unassigned'] = (unitCounts['Unassigned'] || 0) + 1;
+      }
+
       // Check joined this month
       if (m.dateJoined) {
         const dj = new Date(m.dateJoined);
@@ -315,9 +369,19 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         else ageGroups['66+']++;
       }
 
-      // Department
-      const dept = m.department || 'Unassigned';
-      deptCounts[dept] = (deptCounts[dept] || 0) + 1;
+      // Department status & department distribution
+      const rawDept = (m.department || '').trim();
+      if (rawDept !== '' && rawDept.toLowerCase() !== 'unassigned') {
+        deptCounts[rawDept] = (deptCounts[rawDept] || 0) + 1;
+        if (rawDept.toLowerCase() !== 'general assembly') {
+          assignedDeptCount++;
+        } else {
+          unassignedDeptCount++;
+        }
+      } else {
+        unassignedDeptCount++;
+        deptCounts['Unassigned'] = (deptCounts['Unassigned'] || 0) + 1;
+      }
     }
 
     return {
@@ -331,8 +395,13 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       newMembersThisMonth: newThisMonth,
       ageDistribution: ageGroups,
       departmentDistribution: deptCounts,
+      unitDistribution: unitCounts,
       statusDistribution: statusCounts,
-      genderDistribution: genderCounts
+      genderDistribution: genderCounts,
+      unassignedWsf: unassignedWsfCount,
+      assignedWsf: assignedWsfCount,
+      unassignedDepartment: unassignedDeptCount,
+      assignedDepartment: assignedDeptCount
     };
   }, [activeMembers]);
 
@@ -360,13 +429,35 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       // Department
-      if (filters.department !== 'all' && m.department !== filters.department) {
-        return false;
+      if (filters.department !== 'all') {
+        const rawDept = (m.department || '').trim();
+        if (filters.department === 'unassigned') {
+          if (rawDept !== '' && rawDept.toLowerCase() !== 'unassigned' && rawDept.toLowerCase() !== 'general assembly') {
+            return false;
+          }
+        } else if (filters.department === 'assigned') {
+          if (rawDept === '' || rawDept.toLowerCase() === 'unassigned' || rawDept.toLowerCase() === 'general assembly') {
+            return false;
+          }
+        } else if (rawDept.toLowerCase() !== filters.department.toLowerCase().trim()) {
+          return false;
+        }
       }
 
-      // Unit
-      if (filters.unit !== 'all' && m.unit !== filters.unit) {
-        return false;
+      // Unit / WSF Cell Fellowship
+      if (filters.unit !== 'all') {
+        const rawUnit = (m.unit || '').trim();
+        if (filters.unit === 'unassigned') {
+          if (rawUnit !== '' && rawUnit.toLowerCase() !== 'unassigned') {
+            return false;
+          }
+        } else if (filters.unit === 'assigned') {
+          if (rawUnit === '' || rawUnit.toLowerCase() === 'unassigned') {
+            return false;
+          }
+        } else if (rawUnit.toLowerCase() !== filters.unit.toLowerCase().trim()) {
+          return false;
+        }
       }
 
       // Membership Status
@@ -526,6 +617,32 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return result;
   };
 
+  const resetAllWSFAssignments = async (): Promise<{ count: number }> => {
+    const adminUid = adminProfile?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || 'Super Admin';
+    const result = await resetAllMembersWSF(adminUid, adminName);
+    
+    // Refresh state from updated cache
+    const latest = getCachedMembers();
+    setAllMembers(latest);
+
+    showToast('success', `All ${result.count} members' WSF cell fellowships reset to Unassigned. Manual assignment is now active.`);
+    return result;
+  };
+
+  const assignMemberWSFUnit = async (memberId: string, unit: string): Promise<Member> => {
+    const adminUid = adminProfile?.uid || 'admin';
+    const adminName = adminProfile?.displayName || 'Administrator';
+    const updated = await assignMemberWSF(memberId, unit, adminUid, adminName);
+
+    setAllMembers((prev) =>
+      prev.map((m) => (m.memberId === memberId || m.id === memberId ? updated : m))
+    );
+
+    showToast('success', `WSF assignment updated for ${updated.fullName}: ${unit || 'Unassigned'}.`);
+    return updated;
+  };
+
   const saveSettings = async (updates: Partial<ChurchSettings>): Promise<void> => {
     const updated = await updateChurchSettings(updates);
     setSettings(updated);
@@ -558,8 +675,12 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         restoreDeletedMember,
         permanentlyDeleteMember,
         importSpreadsheetData,
+        resetAllWSFAssignments,
+        assignMemberWSFUnit,
         saveSettings,
         saveChurchSettings: saveSettings,
+        allDepartments,
+        allUnits,
         getNextId,
         toasts,
         showToast,

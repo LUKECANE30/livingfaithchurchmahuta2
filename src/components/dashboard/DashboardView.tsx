@@ -15,7 +15,8 @@ import {
   BarChart,
   ShieldAlert,
   Download,
-  Award
+  Award,
+  Home
 } from 'lucide-react';
 import { getInitialsAvatar } from '../../lib/imageUtils';
 
@@ -407,6 +408,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate }) => {
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
               </button>
+
+              <button
+                onClick={() => onNavigate('departments')}
+                className="w-full text-left p-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-800 flex items-center justify-between transition-colors border border-slate-200"
+              >
+                <span className="flex items-center gap-2">
+                  <Home className="w-4 h-4 text-red-600" />
+                  WSF Cell Centers & Manual Assignment
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+              </button>
+
+              {stats.unassignedWsf > 0 && (
+                <button
+                  onClick={() => onNavigate('departments')}
+                  className="w-full text-left p-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-xs font-bold text-amber-900 flex items-center justify-between transition-colors border border-amber-200"
+                >
+                  <span className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                    <span>{stats.unassignedWsf} Members Need WSF Assignment</span>
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-amber-700" />
+                </button>
+              )}
 
               {isSuperAdmin && (
                 <button

@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useChurch } from '../../context/ChurchContext';
 import { useAuth } from '../../context/AuthContext';
 import { getInitialsAvatar } from '../../lib/imageUtils';
 import { exportMemberProfilePDF } from '../../lib/pdfExport';
 import { ConfirmModal } from '../common/ConfirmModal';
+import { AdministratorAccessSection } from '../admin/AdministratorAccessSection';
 import {
   ArrowLeft,
   Edit2,
@@ -16,6 +17,8 @@ import {
   Calendar,
   Building,
   Shield,
+  ShieldCheck,
+  Crown,
   HeartHandshake,
   FileText,
   Cake,
@@ -34,13 +37,39 @@ export const MemberProfile: React.FC<MemberProfileProps> = ({
   memberId,
   onNavigate,
 }) => {
-  const { members, settings, removeMember } = useChurch();
+  const { members, settings, removeMember, assignMemberWSFUnit, allUnits } = useChurch();
   const { isSuperAdmin } = useAuth();
 
   const [showDeleteModal, setShowDeleteModal] = useState<boolean>(false);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [isEditingWSF, setIsEditingWSF] = useState<boolean>(false);
+  const [selectedWSF, setSelectedWSF] = useState<string>('');
+  const [isSavingWSF, setIsSavingWSF] = useState<boolean>(false);
 
   const member = members.find((m) => m.memberId === memberId || m.id === memberId);
+
+  const deptMemberCount = useMemo(() => {
+    if (!member) return 0;
+    const currentDept = (member.department || 'General Assembly').toLowerCase().trim();
+    return members.filter((m) => (m.department || 'General Assembly').toLowerCase().trim() === currentDept).length;
+  }, [member, members]);
+
+  const unitMemberCount = useMemo(() => {
+    if (!member || !member.unit) return 0;
+    const currentUnit = member.unit.toLowerCase().trim();
+    return members.filter((m) => (m.unit || '').toLowerCase().trim() === currentUnit).length;
+  }, [member, members]);
+
+  const handleSaveWSF = async () => {
+    if (!member) return;
+    setIsSavingWSF(true);
+    try {
+      await assignMemberWSFUnit(member.memberId, selectedWSF);
+      setIsEditingWSF(false);
+    } finally {
+      setIsSavingWSF(false);
+    }
+  };
 
   if (!member) {
     return (
@@ -202,7 +231,15 @@ export const MemberProfile: React.FC<MemberProfileProps> = ({
                   {member.department || 'General Assembly'}
                 </span>
                 <span>•</span>
-                <span className="text-slate-700 font-semibold">{member.unit || 'Main Sanctuary'}</span>
+                {member.unit ? (
+                  <span className="text-slate-800 font-semibold bg-slate-100 px-2.5 py-0.5 rounded-full border border-slate-200">
+                    WSF: {member.unit}
+                  </span>
+                ) : (
+                  <span className="text-amber-800 font-semibold bg-amber-50 px-2.5 py-0.5 rounded-full border border-amber-200 text-xs">
+                    WSF: Unassigned
+                  </span>
+                )}
                 <span>•</span>
                 <span className="text-slate-700 font-bold">{member.gender}</span>
               </p>
@@ -305,12 +342,72 @@ export const MemberProfile: React.FC<MemberProfileProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 bg-slate-50 p-5 rounded-2xl border border-slate-100">
               <div>
                 <p className="text-[11px] font-bold text-slate-400 uppercase">Department / Ministry</p>
-                <p className="text-sm font-bold text-slate-900 mt-0.5 capitalize">{member.department || 'General Assembly'}</p>
+                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                  <p className="text-sm font-bold text-slate-900">{member.department || 'General Assembly'}</p>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700">
+                    {deptMemberCount} Member{deptMemberCount !== 1 ? 's' : ''}
+                  </span>
+                </div>
               </div>
 
-              <div>
-                <p className="text-[11px] font-bold text-slate-400 uppercase">Unit / Cell Fellowship</p>
-                <p className="text-sm font-bold text-slate-900 mt-0.5">{member.unit || 'Main Sanctuary'}</p>
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] font-bold text-slate-400 uppercase">WSF Cell Fellowship (Unit)</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedWSF(member.unit || '');
+                      setIsEditingWSF(!isEditingWSF);
+                    }}
+                    className="text-xs font-bold text-red-600 hover:text-red-700 underline print:hidden"
+                  >
+                    {isEditingWSF ? 'Cancel' : member.unit ? 'Change WSF' : 'Assign WSF Center'}
+                  </button>
+                </div>
+
+                {isEditingWSF ? (
+                  <div className="mt-1.5 flex items-center gap-2 print:hidden">
+                    <select
+                      value={selectedWSF}
+                      onChange={(e) => setSelectedWSF(e.target.value)}
+                      className="text-xs bg-white border border-slate-300 rounded-xl p-2 font-medium flex-1 focus:ring-2 focus:ring-red-600"
+                    >
+                      <option value="">-- Unassigned (None) --</option>
+                      {allUnits.map((u) => (
+                        <option key={u} value={u}>
+                          {u} Center
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleSaveWSF}
+                      disabled={isSavingWSF}
+                      className="px-3 py-2 bg-red-600 text-white rounded-xl text-xs font-bold hover:bg-red-700 disabled:opacity-50 transition-colors shadow-xs"
+                    >
+                      {isSavingWSF ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-1">
+                    {member.unit ? (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                          <span>{member.unit} Center</span>
+                        </p>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                          {unitMemberCount} Member{unitMemberCount !== 1 ? 's' : ''}
+                        </span>
+                      </div>
+                    ) : (
+                      <p className="text-xs font-bold text-amber-700 flex items-center gap-1.5 bg-amber-50/80 px-2.5 py-1.5 rounded-lg border border-amber-200">
+                        <span className="w-2 h-2 rounded-full bg-amber-500" />
+                        <span>Unassigned (Manual assignment required)</span>
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -376,6 +473,27 @@ export const MemberProfile: React.FC<MemberProfileProps> = ({
               <div className="bg-red-50/30 border border-red-200/60 p-5 rounded-2xl text-slate-800 text-sm leading-relaxed">
                 {member.notes}
               </div>
+            </div>
+          )}
+
+          {/* 5. ADMINISTRATOR ACCESS & DATABASE ROLES */}
+          {isSuperAdmin && (
+            <div className="pt-6 border-t border-slate-200 print:hidden space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-neutral-400 flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-red-600" />
+                  5. Administrator Access & Role Configuration
+                </h3>
+                <span className="text-[11px] font-bold text-slate-500 bg-slate-100 px-2.5 py-0.5 rounded-full">
+                  Super Admin Management Privilege
+                </span>
+              </div>
+              <AdministratorAccessSection
+                currentMemberEmail={member.email}
+                currentMemberName={member.fullName}
+                currentMemberId={member.memberId}
+                isMemberProfileView={true}
+              />
             </div>
           )}
         </div>

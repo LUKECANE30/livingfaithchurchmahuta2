@@ -2,10 +2,13 @@ import React, { useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useChurch } from '../../context/ChurchContext';
 import { LivingFaithLogo } from './LivingFaithLogo';
+import { SuperAdminProfileModal } from '../admin/SuperAdminProfileModal';
 import { 
   Search, 
   Cake, 
   Shield, 
+  ShieldCheck,
+  Crown,
   LogOut, 
   User as UserIcon, 
   Menu, 
@@ -32,6 +35,7 @@ export const Header: React.FC<HeaderProps> = ({
   const { settings, birthdaysToday, filters, setFilters } = useChurch();
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showRoleSwitcher, setShowRoleSwitcher] = useState(false);
+  const [showSuperAdminModal, setShowSuperAdminModal] = useState(false);
 
   return (
     <header 
@@ -178,6 +182,39 @@ export const Header: React.FC<HeaderProps> = ({
                 </div>
 
                 <div className="py-1">
+                  {isSuperAdmin && (
+                    <button
+                      onClick={() => {
+                        setShowProfileMenu(false);
+                        setShowSuperAdminModal(true);
+                      }}
+                      className="w-full text-left px-4 py-2.5 text-xs text-amber-900 bg-amber-50/70 hover:bg-amber-100 flex items-center justify-between font-bold border-y border-amber-200/60"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Crown className="w-4 h-4 text-amber-600" />
+                        Super Admin Profile & Roles
+                      </span>
+                      <span className="text-[10px] bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded font-black">
+                        Manage
+                      </span>
+                    </button>
+                  )}
+
+                  {isSuperAdmin && (
+                    <button
+                      onClick={() => {
+                        setShowProfileMenu(false);
+                        onNavigate('administrators');
+                      }}
+                      className="w-full text-left px-4 py-2 text-xs text-slate-700 hover:bg-slate-50 hover:text-black flex items-center justify-between font-medium"
+                    >
+                      <span className="flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-red-600" />
+                        Administrator Access Console
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     onClick={() => {
                       setShowProfileMenu(false);
@@ -260,6 +297,16 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Super Admin Profile & Access Modal */}
+      <SuperAdminProfileModal
+        isOpen={showSuperAdminModal}
+        onClose={() => setShowSuperAdminModal(false)}
+        onNavigateToConsole={() => {
+          setShowSuperAdminModal(false);
+          onNavigate('administrators');
+        }}
+      />
     </header>
   );
 };

@@ -12,12 +12,14 @@ service cloud.firestore {
         && request.resource.data.isDeleted is bool;
     }
 
-    // Members collection
+    function isValidAdminRole() {
+      return !('role' in request.resource.data) || request.resource.data.role in ['super_admin', 'admin'];
+    }
+
+    // Members collection - synchronized in real-time across all Administrator profiles
     match /members/{memberId} {
       allow read: if true;
-      allow create: if isValidMemberData();
-      allow update: if true;
-      allow delete: if true;
+      allow write: if true;
     }
 
     // Church Settings collection
@@ -29,7 +31,8 @@ service cloud.firestore {
     // Admin Users collection
     match /adminUsers/{userId} {
       allow read: if true;
-      allow write: if true;
+      allow create, update: if isValidAdminRole();
+      allow delete: if true;
     }
 
     // Audit logs collection

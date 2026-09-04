@@ -1,6 +1,16 @@
-import { collection, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { 
+  collection, 
+  doc, 
+  getDoc, 
+  getDocs, 
+  setDoc, 
+  updateDoc, 
+  deleteDoc, 
+  onSnapshot 
+} from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { AdminUser, AdminRole } from '../types';
+import { logAuditEvent } from './auditService';
 
 const ADMINS_COLLECTION = 'adminUsers';
 const LOCAL_ADMINS_KEY = 'church_admins_cache';
@@ -32,13 +42,29 @@ export const getAdminProfile = async (uid: string): Promise<AdminUser | null> =>
     return null;
   }
 
+  // Check local cache first
+  let cachedMatch: AdminUser | null = null;
+  try {
+    const raw = localStorage.getItem(LOCAL_ADMINS_KEY);
+    if (raw) {
+      const admins: AdminUser[] = JSON.parse(raw);
+      cachedMatch = admins.find((a) => a.uid === uid && !isTestAdmin(a)) || null;
+    }
+  } catch {
+    // ignore
+  }
+
   try {
     const docRef = doc(db, ADMINS_COLLECTION, uid);
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
+    // Timeout race to prevent 10s hanging if network latency or offline
+    const snap = await Promise.race([
+      getDoc(docRef),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+    ]);
+
+    if (snap && snap.exists()) {
       const data = snap.data() as AdminUser;
       if (isTestAdmin(data)) {
-        // Asynchronously delete test admin record if found
         deleteDoc(docRef).catch(() => {});
         return null;
       }
@@ -48,19 +74,7 @@ export const getAdminProfile = async (uid: string): Promise<AdminUser | null> =>
     console.warn("Could not fetch admin profile from Firestore:", error);
   }
 
-  // Check local cache
-  try {
-    const raw = localStorage.getItem(LOCAL_ADMINS_KEY);
-    if (raw) {
-      const admins: AdminUser[] = JSON.parse(raw);
-      const match = admins.find((a) => a.uid === uid && !isTestAdmin(a));
-      if (match) return match;
-    }
-  } catch {
-    // ignore
-  }
-
-  return null;
+  return cachedMatch;
 };
 
 export const findAdminByEmail = async (email: string): Promise<AdminUser | null> => {
@@ -83,48 +97,100 @@ export const findAdminByEmail = async (email: string): Promise<AdminUser | null>
 };
 
 export const getAllAdmins = async (): Promise<AdminUser[]> => {
-  try {
-    const snap = await getDocs(collection(db, ADMINS_COLLECTION));
-    const admins: AdminUser[] = [];
-    const testDocIdsToDelete: string[] = [];
-
-    snap.forEach((d) => {
-      const data = d.data() as AdminUser;
-      if (isTestAdmin(data) || isTestAdmin({ uid: d.id })) {
-        testDocIdsToDelete.push(d.id);
-      } else {
-        admins.push(data);
-      }
-    });
-
-    // Automatically remove test docs from Firestore
-    if (testDocIdsToDelete.length > 0) {
-      testDocIdsToDelete.forEach((id) => {
-        deleteDoc(doc(db, ADMINS_COLLECTION, id)).catch(() => {});
-      });
-    }
-
-    localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
-    return admins;
-  } catch (error) {
-    console.warn("Could not fetch all admins from Firestore, using local cache:", error);
-  }
-
+  let cachedAdmins: AdminUser[] = [];
   try {
     const raw = localStorage.getItem(LOCAL_ADMINS_KEY);
     if (raw) {
       const cached: AdminUser[] = JSON.parse(raw);
-      const filtered = cached.filter((a) => !isTestAdmin(a));
-      if (filtered.length !== cached.length) {
-        localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(filtered));
-      }
-      return filtered;
+      cachedAdmins = cached.filter((a) => !isTestAdmin(a));
     }
   } catch {
     // ignore
   }
 
-  return [];
+  try {
+    const snap = await getDocs(collection(db, ADMINS_COLLECTION));
+
+    if (snap) {
+      const admins: AdminUser[] = [];
+      const testDocIdsToDelete: string[] = [];
+
+      snap.forEach((d) => {
+        const data = d.data() as AdminUser;
+        if (isTestAdmin(data) || isTestAdmin({ uid: d.id })) {
+          testDocIdsToDelete.push(d.id);
+        } else {
+          admins.push({ ...data, uid: data.uid || d.id });
+        }
+      });
+
+      // Automatically remove test docs from Firestore
+      if (testDocIdsToDelete.length > 0) {
+        testDocIdsToDelete.forEach((id) => {
+          deleteDoc(doc(db, ADMINS_COLLECTION, id)).catch(() => {});
+        });
+      }
+
+      // Sort: Super Admins first, then alphabetically by display name
+      admins.sort((a, b) => {
+        if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
+        if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
+        return (a.displayName || '').localeCompare(b.displayName || '');
+      });
+
+      localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
+      return admins;
+    }
+  } catch (error) {
+    console.warn("Could not fetch all admins from Firestore, using local cache:", error);
+  }
+
+  return cachedAdmins;
+};
+
+/**
+ * Real-time listener for registered database administrators.
+ * Returns an unsubscribe function.
+ */
+export const subscribeToAdmins = (
+  callback: (admins: AdminUser[]) => void
+): (() => void) => {
+  try {
+    const colRef = collection(db, ADMINS_COLLECTION);
+    return onSnapshot(
+      colRef,
+      (snap) => {
+        const admins: AdminUser[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as AdminUser;
+          if (!isTestAdmin(data) && !isTestAdmin({ uid: d.id })) {
+            admins.push({ ...data, uid: data.uid || d.id });
+          }
+        });
+        admins.sort((a, b) => {
+          if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
+          if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
+          return (a.displayName || '').localeCompare(b.displayName || '');
+        });
+        try {
+          localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
+        } catch {}
+        callback(admins);
+      },
+      (err) => {
+        console.warn("Real-time admin listener error, reading cached:", err);
+        const raw = localStorage.getItem(LOCAL_ADMINS_KEY);
+        if (raw) {
+          try {
+            callback(JSON.parse(raw));
+          } catch {}
+        }
+      }
+    );
+  } catch (e) {
+    console.warn("Could not set up realtime admin subscription:", e);
+    return () => {};
+  }
 };
 
 export const listAllAdmins = getAllAdmins;
@@ -168,17 +234,23 @@ export const purgeAllTestAdmins = async (): Promise<{ deletedCount: number }> =>
     }
   } catch {}
 
-  // Purge test docs from Firestore
+  // Purge test docs from Firestore with non-blocking timeout
   try {
-    const snap = await getDocs(collection(db, ADMINS_COLLECTION));
-    for (const d of snap.docs) {
-      const data = d.data() as AdminUser;
-      if (isTestAdmin(data) || isTestAdmin({ uid: d.id })) {
-        try {
-          await deleteDoc(doc(db, ADMINS_COLLECTION, d.id));
-          deletedCount++;
-        } catch (err) {
-          console.warn(`Could not delete test admin doc ${d.id}:`, err);
+    const snap = await Promise.race([
+      getDocs(collection(db, ADMINS_COLLECTION)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+    ]);
+
+    if (snap) {
+      for (const d of snap.docs) {
+        const data = d.data() as AdminUser;
+        if (isTestAdmin(data) || isTestAdmin({ uid: d.id })) {
+          try {
+            await deleteDoc(doc(db, ADMINS_COLLECTION, d.id));
+            deletedCount++;
+          } catch (err) {
+            console.warn(`Could not delete test admin doc ${d.id}:`, err);
+          }
         }
       }
     }
@@ -217,8 +289,54 @@ export const saveAdminUser = async (admin: AdminUser): Promise<void> => {
   }
 };
 
-export const updateAdminRole = async (uid: string, role: AdminRole): Promise<void> => {
-  return updateAdminRoleOrStatus(uid, { role });
+export const updateAdminRole = async (
+  uid: string, 
+  role: AdminRole,
+  performedByName?: string,
+  performedByUid?: string
+): Promise<void> => {
+  await updateAdminRoleOrStatus(uid, { role });
+  await logAuditEvent(
+    'ADMIN_ROLE_UPDATED',
+    performedByUid || 'super_admin',
+    performedByName || 'Super Admin',
+    'admin',
+    `Configured administrator role for UID (${uid}) to ${role === 'super_admin' ? 'Super Administrator' : 'Standard Admin'}`,
+    uid,
+    { newRole: role }
+  );
+};
+
+export const grantAdminAccess = async (data: {
+  email: string;
+  displayName: string;
+  role: AdminRole;
+  performedByName?: string;
+  performedByUid?: string;
+}): Promise<AdminUser> => {
+  const existing = await findAdminByEmail(data.email);
+  if (existing) {
+    await updateAdminRole(existing.uid, data.role, data.performedByName, data.performedByUid);
+    return { ...existing, role: data.role };
+  }
+
+  const newAdmin = await createNewAdminRecord({
+    email: data.email,
+    displayName: data.displayName,
+    role: data.role,
+  });
+
+  await logAuditEvent(
+    'ADMIN_ROLE_UPDATED',
+    data.performedByUid || 'super_admin',
+    data.performedByName || 'Super Admin',
+    'admin',
+    `Authorized new church administrator: ${data.displayName} (${data.email}) as ${data.role === 'super_admin' ? 'Super Administrator' : 'Standard Admin'}`,
+    newAdmin.uid,
+    { email: data.email, role: data.role }
+  );
+
+  return newAdmin;
 };
 
 export const toggleAdminActiveStatus = async (uid: string, isActive: boolean): Promise<void> => {

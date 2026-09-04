@@ -43,8 +43,13 @@
         "displayName": { "type": "string" },
         "role": { "type": "string", "enum": ["super_admin", "admin"] },
         "status": { "type": "string", "enum": ["active", "suspended"] },
+        "isActive": { "type": "boolean" },
+        "photoURL": { "type": "string" },
+        "authProvider": { "type": "string" },
         "createdAt": { "type": "string" },
-        "lastLogin": { "type": "string" }
+        "updatedAt": { "type": "string" },
+        "lastLogin": { "type": "string" },
+        "lastLoginAt": { "type": "string" }
       },
       "required": ["uid", "email", "role"]
     },

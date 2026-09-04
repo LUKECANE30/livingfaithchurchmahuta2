@@ -27,7 +27,8 @@ import {
   ShieldAlert,
   Printer,
   Archive,
-  RefreshCw
+  RefreshCw,
+  Home
 } from 'lucide-react';
 
 interface MemberListProps {
@@ -46,7 +47,11 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
     restoreDeletedMember,
     permanentlyDeleteMember,
     importSpreadsheetData,
-    loading
+    loading,
+    members,
+    stats,
+    allDepartments,
+    allUnits
   } = useChurch();
 
   const { isSuperAdmin } = useAuth();
@@ -242,6 +247,7 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
             <span>Filters & Sort</span>
             {(filters.gender !== 'all' ||
               filters.department !== 'all' ||
+              filters.unit !== 'all' ||
               filters.membershipStatus !== 'all' ||
               filters.baptismStatus !== 'all' ||
               filters.ageRange !== 'all') && (
@@ -265,7 +271,34 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
 
         {/* Collapsible Filter & Sorting Controls */}
         {showFilterDrawer && (
-          <div className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 animate-fade-in text-xs">
+          <div className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 animate-fade-in text-xs">
+            {/* WSF Cell Fellowship Filter */}
+            <div>
+              <label className="block font-bold text-slate-600 mb-1">WSF Cell Fellowship</label>
+              <select
+                value={filters.unit}
+                onChange={(e) => {
+                  setFilters((prev) => ({ ...prev, unit: e.target.value }));
+                  setCurrentPage(1);
+                }}
+                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 font-medium text-slate-800 focus:ring-2 focus:ring-amber-500"
+              >
+                <option value="all">All WSF Centers ({members.length})</option>
+                <option value="unassigned">⚠️ Unassigned ({stats.unassignedWsf})</option>
+                <option value="assigned">✅ Assigned Centers ({stats.assignedWsf})</option>
+                {allUnits.map((u) => {
+                  const count = members.filter(
+                    (m) => (m.unit || '').toLowerCase().trim() === u.toLowerCase().trim()
+                  ).length;
+                  return (
+                    <option key={u} value={u}>
+                      {u} Center ({count})
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
             {/* Gender Filter */}
             <div>
               <label className="block font-bold text-slate-600 mb-1">Gender</label>
@@ -295,12 +328,19 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
                 }}
                 className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2 font-medium text-slate-800 focus:ring-2 focus:ring-amber-500"
               >
-                <option value="all">All Departments</option>
-                {settings.departments.map((dept) => (
-                  <option key={dept} value={dept}>
-                    {dept}
-                  </option>
-                ))}
+                <option value="all">All Departments ({members.length})</option>
+                <option value="assigned">Assigned to Ministry ({stats.assignedDepartment})</option>
+                <option value="unassigned">General Assembly / Unassigned ({stats.unassignedDepartment})</option>
+                {allDepartments.map((dept) => {
+                  const count = members.filter(
+                    (m) => (m.department || '').toLowerCase().trim() === dept.toLowerCase().trim()
+                  ).length;
+                  return (
+                    <option key={dept} value={dept}>
+                      {dept} ({count})
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -404,6 +444,27 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
         )}
       </div>
 
+      {/* Manual WSF Assignment Notice Banner */}
+      {stats.unassignedWsf > 0 && activeTab === 'active' && filters.unit !== 'unassigned' && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-xs animate-fade-in">
+          <div className="flex items-center gap-2.5 text-amber-900">
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0 animate-pulse" />
+            <span className="leading-relaxed">
+              <strong>{stats.unassignedWsf} members</strong> currently have no WSF Cell Fellowship assigned. Automatic assignments were reset so each member can be manually assigned by members and Super Admin.
+            </span>
+          </div>
+          <button
+            onClick={() => {
+              setFilters((prev) => ({ ...prev, unit: 'unassigned' }));
+              setCurrentPage(1);
+            }}
+            className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 shadow-xs transition-colors"
+          >
+            Filter Unassigned Members
+          </button>
+        </div>
+      )}
+
       {/* Members Content: Table vs Grid Cards */}
       {paginatedMembers.length === 0 ? (
         <div className="bg-white rounded-2xl p-12 text-center border border-slate-200 shadow-sm space-y-4">
@@ -486,7 +547,17 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
                         <p className="font-bold text-slate-800 line-clamp-1">
                           {member.department || 'General Assembly'}
                         </p>
-                        <p className="text-[11px] text-slate-500 line-clamp-1">{member.unit || 'Main Sanctuary'}</p>
+                        {member.unit ? (
+                          <p className="text-[11px] text-slate-600 font-medium flex items-center gap-1 line-clamp-1 mt-0.5">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                            <span>WSF: {member.unit}</span>
+                          </p>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 mt-0.5">
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+                            WSF: Unassigned
+                          </span>
+                        )}
                       </td>
 
                       {/* Gender & DOB */}
@@ -628,6 +699,16 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
                 <div className="flex items-center gap-2">
                   <Building className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span className="line-clamp-1">{member.department || 'General Assembly'}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Home className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  {member.unit ? (
+                    <span className="line-clamp-1 font-semibold text-slate-800">WSF: {member.unit}</span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                      WSF: Unassigned
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
