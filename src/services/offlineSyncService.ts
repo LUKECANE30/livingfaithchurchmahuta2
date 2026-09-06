@@ -222,7 +222,139 @@ export const clearCompletedSyncQueue = (): void => {
   notifyStatusChange();
 };
 
-// Main Sync Worker: Sequentially synchronizes pending local records to central Cloud backend
+// Helper to perform Firestore write with a strict timeout so UI never hangs
+const tryFirestoreWithTimeout = async (fn: () => Promise<any>, timeoutMs = 1200): Promise<boolean> => {
+  try {
+    await Promise.race([
+      fn(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore timeout')), timeoutMs))
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// Synchronize a single mutation item with central server and background cloud
+const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
+  let syncSucceeded = false;
+
+  switch (item.action) {
+    case 'CREATE_MEMBER':
+    case 'UPDATE_MEMBER':
+    case 'RESTORE_MEMBER': {
+      // 1. Central Server DB (shared across all admins)
+      try {
+        const apiRes = await fetch('/api/members', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item.payload)
+        });
+        if (apiRes.ok) {
+          syncSucceeded = true;
+          // Trigger Firestore write in background without blocking queue
+          const docRef = doc(db, 'members', item.docId);
+          setDoc(docRef, item.payload, { merge: true }).catch(() => {});
+        }
+      } catch {}
+
+      // If server was unreachable, attempt Firestore with short timeout
+      if (!syncSucceeded) {
+        const docRef = doc(db, 'members', item.docId);
+        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 1500);
+      }
+      break;
+    }
+
+    case 'DELETE_MEMBER': {
+      try {
+        const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item.payload || {})
+        });
+        if (apiRes.ok) {
+          syncSucceeded = true;
+          const docRef = doc(db, 'members', item.docId);
+          setDoc(docRef, item.payload, { merge: true }).catch(() => {});
+        }
+      } catch {}
+
+      if (!syncSucceeded) {
+        const docRef = doc(db, 'members', item.docId);
+        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 1500);
+      }
+      break;
+    }
+
+    case 'HARD_DELETE_MEMBER': {
+      try {
+        const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
+          method: 'DELETE'
+        });
+        if (apiRes.ok) {
+          syncSucceeded = true;
+          const docRef = doc(db, 'members', item.docId);
+          deleteDoc(docRef).catch(() => {});
+        }
+      } catch {}
+
+      if (!syncSucceeded) {
+        const docRef = doc(db, 'members', item.docId);
+        syncSucceeded = await tryFirestoreWithTimeout(() => deleteDoc(docRef), 1500);
+      }
+      break;
+    }
+
+    case 'UPDATE_SETTINGS': {
+      try {
+        const apiRes = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item.payload)
+        });
+        if (apiRes.ok) syncSucceeded = true;
+      } catch {}
+
+      const docRef = doc(db, 'churchSettings', item.docId || 'global');
+      if (syncSucceeded) {
+        setDoc(docRef, item.payload, { merge: true }).catch(() => {});
+      } else {
+        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 1500);
+      }
+      break;
+    }
+
+    case 'LOG_AUDIT': {
+      try {
+        const apiRes = await fetch('/api/audit-logs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item.payload)
+        });
+        if (apiRes.ok) syncSucceeded = true;
+      } catch {}
+
+      const logsRef = collection(db, 'auditLogs');
+      if (syncSucceeded) {
+        addDoc(logsRef, item.payload).catch(() => {});
+      } else {
+        await tryFirestoreWithTimeout(() => addDoc(logsRef, item.payload), 1200);
+        // Audit log is already saved in local storage, mark succeeded to prevent queue stagnation
+        syncSucceeded = true;
+      }
+      break;
+    }
+
+    default:
+      syncSucceeded = true;
+      break;
+  }
+
+  return syncSucceeded;
+};
+
+// Main Sync Worker: Rapidly and concurrently synchronizes pending local mutations
 export const processSyncQueue = async (): Promise<{ total: number; synced: number; failed: number }> => {
   if (isCurrentlySyncing) {
     return { total: 0, synced: 0, failed: 0 };
@@ -248,117 +380,37 @@ export const processSyncQueue = async (): Promise<{ total: number; synced: numbe
   let syncedCount = 0;
   let failedCount = 0;
 
-  for (const item of pendingItems) {
-    // Check if network went down mid-process
-    if (!isEffectiveOnline()) {
-      failedCount++;
-      break;
-    }
-
-    try {
-      // Execute based on action and collection
-      let syncSucceeded = false;
-
-      switch (item.action) {
-        case 'CREATE_MEMBER':
-        case 'UPDATE_MEMBER':
-        case 'RESTORE_MEMBER': {
-          // Attempt server API persistence first
-          try {
-            const apiRes = await fetch('/api/members', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(item.payload)
-            });
-            if (apiRes.ok) syncSucceeded = true;
-          } catch {}
-
-          // Also attempt Firestore write
-          try {
-            const docRef = doc(db, 'members', item.docId);
-            await setDoc(docRef, item.payload, { merge: true });
-            syncSucceeded = true;
-          } catch (fsErr) {
-            if (!syncSucceeded) throw fsErr;
+  // Process pending items concurrently in parallel batches (up to 6 at a time)
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < pendingItems.length; i += BATCH_SIZE) {
+    const batch = pendingItems.slice(i, i + BATCH_SIZE);
+    
+    await Promise.allSettled(
+      batch.map(async (item) => {
+        try {
+          const success = await syncSingleItem(item);
+          if (success) {
+            item.status = 'synced';
+            item.lastError = undefined;
+            syncedCount++;
+          } else {
+            item.retryCount = (item.retryCount || 0) + 1;
+            item.status = 'failed';
+            item.lastError = 'Sync attempted; will retry when backend network is reachable.';
+            failedCount++;
           }
-          break;
+        } catch (err: unknown) {
+          console.warn(`Error synchronizing item ${item.id} (${item.action}):`, err);
+          item.retryCount = (item.retryCount || 0) + 1;
+          item.status = 'failed';
+          item.lastError = sanitizeErrorMessage(err, 'Database sync could not be completed.');
+          failedCount++;
         }
-
-        case 'DELETE_MEMBER': {
-          try {
-            const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
-              method: 'DELETE',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(item.payload || {})
-            });
-            if (apiRes.ok) syncSucceeded = true;
-          } catch {}
-
-          try {
-            const docRef = doc(db, 'members', item.docId);
-            await setDoc(docRef, item.payload, { merge: true });
-            syncSucceeded = true;
-          } catch (fsErr) {
-            if (!syncSucceeded) throw fsErr;
-          }
-          break;
-        }
-
-        case 'HARD_DELETE_MEMBER': {
-          try {
-            const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
-              method: 'DELETE'
-            });
-            if (apiRes.ok) syncSucceeded = true;
-          } catch {}
-
-          try {
-            const docRef = doc(db, 'members', item.docId);
-            await deleteDoc(docRef);
-            syncSucceeded = true;
-          } catch (fsErr) {
-            if (!syncSucceeded) throw fsErr;
-          }
-          break;
-        }
-
-        case 'UPDATE_SETTINGS': {
-          try {
-            const docRef = doc(db, 'churchSettings', item.docId || 'global');
-            await setDoc(docRef, item.payload, { merge: true });
-            syncSucceeded = true;
-          } catch {}
-          break;
-        }
-
-        case 'LOG_AUDIT': {
-          try {
-            const logsRef = collection(db, 'auditLogs');
-            await addDoc(logsRef, item.payload);
-            syncSucceeded = true;
-          } catch {}
-          break;
-        }
-
-        default:
-          syncSucceeded = true;
-          break;
-      }
-
-      // Mark this item as synced
-      item.status = 'synced';
-      item.lastError = undefined;
-      syncedCount++;
-    } catch (err: unknown) {
-      console.warn(`Error synchronizing item ${item.id} (${item.action}):`, err);
-      item.retryCount = (item.retryCount || 0) + 1;
-      item.status = 'failed';
-      item.lastError = sanitizeErrorMessage(err, 'Database sync could not be completed.');
-      failedCount++;
-    }
+      })
+    );
   }
 
-  // Remove synced items to keep storage lean and clean
+  // Remove successfully synced items to keep storage lean and clean
   const remaining = queue.filter((i) => i.status !== 'synced');
   saveSyncQueue(remaining);
 
@@ -373,6 +425,13 @@ export const processSyncQueue = async (): Promise<{ total: number; synced: numbe
     synced: syncedCount,
     failed: failedCount
   };
+};
+
+// Clear entire pending mutation queue (used if administrator wishes to purge stagnant entries)
+export const clearAllPendingQueue = (): void => {
+  saveSyncQueue([]);
+  setLastSyncTime(new Date().toISOString());
+  notifyStatusChange();
 };
 
 // Subscribe to offline sync status updates

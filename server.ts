@@ -6,7 +6,11 @@ import {
   getMemberById,
   upsertMember,
   deleteMemberById,
-  syncMembersBatch
+  syncMembersBatch,
+  getChurchSettingsServer,
+  saveChurchSettingsServer,
+  saveAuditLogServer,
+  getAuditLogsServer
 } from './server/memberDb';
 
 const app = express();
@@ -357,6 +361,29 @@ app.post('/api/audit/verify', (req: CustomRequest, res: Response, next: NextFunc
   } catch (err) {
     next(err);
   }
+});
+
+// Central Church Settings API
+app.get('/api/settings', (req: CustomRequest, res: Response) => {
+  const settings = getChurchSettingsServer();
+  res.json({ success: true, settings, requestId: req.requestId });
+});
+
+app.post('/api/settings', (req: CustomRequest, res: Response) => {
+  const updated = saveChurchSettingsServer(req.body || {});
+  res.json({ success: true, settings: updated, requestId: req.requestId });
+});
+
+// Central Audit Logs API
+app.get('/api/audit-logs', (req: CustomRequest, res: Response) => {
+  const limit = parseInt(req.query.limit as string) || 100;
+  const logs = getAuditLogsServer(limit);
+  res.json({ success: true, count: logs.length, logs, requestId: req.requestId });
+});
+
+app.post('/api/audit-logs', (req: CustomRequest, res: Response) => {
+  const saved = saveAuditLogServer(req.body || {});
+  res.status(201).json({ success: true, log: saved, requestId: req.requestId });
 });
 
 // Safe Error Simulation Endpoint (for verifying structured safe errors)

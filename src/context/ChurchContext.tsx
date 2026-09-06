@@ -22,7 +22,8 @@ import {
   processSyncQueue, 
   setSimulatedOfflineMode, 
   getStorageDiagnostics,
-  getOfflineSyncStatus 
+  getOfflineSyncStatus,
+  clearAllPendingQueue
 } from '../services/offlineSyncService';
 import { sanitizeErrorMessage } from '../lib/errorSanitizer';
 import { useAuth } from './AuthContext';
@@ -107,6 +108,7 @@ interface ChurchContextType {
     isOnline: boolean;
   };
   refreshDiagnostics: () => void;
+  clearPendingQueue: () => void;
   // Database Query & Periodic Update Algorithm
   lastDatabaseSyncTime: Date | null;
   isCheckingDatabase: boolean;
@@ -206,6 +208,12 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const refreshDiagnostics = () => {
     setDiagnostics(getStorageDiagnostics());
+  };
+
+  const clearPendingQueue = () => {
+    clearAllPendingQueue();
+    setDiagnostics(getStorageDiagnostics());
+    showToast('info', 'Local mutation queue was cleared.');
   };
 
   const checkAndUpdateDatabase = async (showNotification = false): Promise<{ count: number; updated: boolean }> => {
@@ -828,6 +836,7 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         toggleSimulatedOffline,
         storageDiagnostics: diagnostics,
         refreshDiagnostics,
+        clearPendingQueue,
         lastDatabaseSyncTime,
         isCheckingDatabase,
         checkAndUpdateDatabase

@@ -14,7 +14,8 @@ import {
   ShieldCheck,
   Zap,
   ArrowUpRight,
-  Info
+  Info,
+  Trash2
 } from 'lucide-react';
 
 export const OfflineSyncIndicator: React.FC = () => {
@@ -23,7 +24,8 @@ export const OfflineSyncIndicator: React.FC = () => {
     triggerManualSync, 
     toggleSimulatedOffline, 
     storageDiagnostics,
-    refreshDiagnostics 
+    refreshDiagnostics,
+    clearPendingQueue
   } = useChurch();
 
   const [isOpen, setIsOpen] = useState(false);
@@ -240,14 +242,27 @@ export const OfflineSyncIndicator: React.FC = () => {
                     <Layers className="w-4 h-4 text-slate-500" />
                     <span>Pending Local Mutations Queue ({pendingCount})</span>
                   </h3>
-                  <button
-                    id="refresh-storage-diagnostics-btn"
-                    onClick={refreshDiagnostics}
-                    className="text-xs text-slate-600 hover:text-slate-900 font-semibold flex items-center gap-1"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>Refresh</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {pendingCount > 0 && (
+                      <button
+                        id="clear-stale-queue-btn"
+                        onClick={clearPendingQueue}
+                        title="Clear queue if mutations are stale or already synchronized"
+                        className="text-xs text-rose-600 hover:text-rose-800 font-semibold flex items-center gap-1 hover:underline"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Clear Queue</span>
+                      </button>
+                    )}
+                    <button
+                      id="refresh-storage-diagnostics-btn"
+                      onClick={refreshDiagnostics}
+                      className="text-xs text-slate-600 hover:text-slate-900 font-semibold flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
                 </div>
 
                 {syncStatus.queue.length === 0 ? (

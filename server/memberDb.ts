@@ -229,3 +229,77 @@ export const syncMembersBatch = (
     members: mergedList
   };
 };
+
+// Central Server Storage for Church Settings & Audit Logs
+const SETTINGS_FILE = path.join(DATA_DIR, 'church_settings.json');
+const AUDIT_FILE = path.join(DATA_DIR, 'church_audit_logs.json');
+
+export const getChurchSettingsServer = (): Record<string, any> => {
+  try {
+    if (fs.existsSync(SETTINGS_FILE)) {
+      const raw = fs.readFileSync(SETTINGS_FILE, 'utf-8');
+      return JSON.parse(raw);
+    }
+  } catch (err) {
+    console.warn("Could not read server settings file:", err);
+  }
+  return {
+    churchName: "Living Faith Church (Winners Chapel) Mahuta",
+    tagline: "Home of Signs and Wonders",
+    address: "Mahuta, Kaduna State, Nigeria",
+    primaryColor: "#059669",
+    secondaryColor: "#dc2626"
+  };
+};
+
+export const saveChurchSettingsServer = (settings: Record<string, any>): Record<string, any> => {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const current = getChurchSettingsServer();
+    const updated = { ...current, ...settings, updatedAt: new Date().toISOString() };
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(updated, null, 2), 'utf-8');
+    return updated;
+  } catch (err) {
+    console.warn("Could not save server settings file:", err);
+    return settings;
+  }
+};
+
+export const saveAuditLogServer = (log: Record<string, any>): Record<string, any> => {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    let logs: any[] = [];
+    if (fs.existsSync(AUDIT_FILE)) {
+      try {
+        logs = JSON.parse(fs.readFileSync(AUDIT_FILE, 'utf-8'));
+      } catch {}
+    }
+    const entry = {
+      id: log.id || `audit_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: log.timestamp || new Date().toISOString(),
+      ...log
+    };
+    logs.unshift(entry);
+    // Keep last 300 logs
+    if (logs.length > 300) logs = logs.slice(0, 300);
+    fs.writeFileSync(AUDIT_FILE, JSON.stringify(logs, null, 2), 'utf-8');
+    return entry;
+  } catch (err) {
+    console.warn("Could not save audit log file:", err);
+    return log;
+  }
+};
+
+export const getAuditLogsServer = (maxCount = 100): any[] => {
+  try {
+    if (fs.existsSync(AUDIT_FILE)) {
+      const logs = JSON.parse(fs.readFileSync(AUDIT_FILE, 'utf-8'));
+      return Array.isArray(logs) ? logs.slice(0, maxCount) : [];
+    }
+  } catch {}
+  return [];
+};
