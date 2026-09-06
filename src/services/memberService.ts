@@ -21,7 +21,8 @@ import {
   addToSyncQueue, 
   getPendingSyncQueue, 
   isEffectiveOnline, 
-  processSyncQueue 
+  processSyncQueue,
+  removeFromSyncQueue
 } from './offlineSyncService';
 
 const MEMBERS_COLLECTION = 'members';
@@ -246,6 +247,26 @@ export const subscribeToMembers = (
     }
   }).catch(() => {});
 
+  // 3. Connect to live Central Server SSE stream for instant real-time multi-admin sync
+  let eventSource: EventSource | null = null;
+  try {
+    if (typeof window !== 'undefined' && 'EventSource' in window) {
+      eventSource = new EventSource('/api/members/events');
+      eventSource.addEventListener('members_updated', () => {
+        fetchAllMembersFromDatabase().then((res) => {
+          if (res.members && res.members.length > 0) {
+            callback(res.members);
+          }
+        }).catch(() => {});
+      });
+      eventSource.onerror = () => {
+        // SSE reconnection handled automatically by browser; fallback polling active
+      };
+    }
+  } catch {
+    // EventSource fallback
+  }
+
   // Multi-tab sync listener
   const handleTabBroadcast = () => {
     const updated = getCachedMembers();
@@ -311,6 +332,11 @@ export const subscribeToMembers = (
 
     return () => {
       unsubscribe();
+      if (eventSource) {
+        try {
+          eventSource.close();
+        } catch {}
+      }
       if (syncChannel) {
         try {
           syncChannel.removeEventListener('message', handleTabBroadcast);
@@ -322,6 +348,11 @@ export const subscribeToMembers = (
   } catch (err) {
     callback(getCachedMembers());
     return () => {
+      if (eventSource) {
+        try {
+          eventSource.close();
+        } catch {}
+      }
       if (syncChannel) {
         try {
           syncChannel.removeEventListener('message', handleTabBroadcast);
@@ -442,7 +473,7 @@ export const fetchAllMembersFromDatabase = async (
 // Periodic database sync algorithm that regularly checks the database and updates the list
 export const startPeriodicMemberSync = (
   onUpdate: (members: Member[]) => void,
-  intervalSeconds = 15
+  intervalSeconds = 6
 ): (() => void) => {
   let isRunning = false;
   let lastKnownFingerprint = '';
@@ -664,14 +695,18 @@ export const createMember = async (
 
   // 4. Send directly to Central Server API (persists across all administrators immediately)
   try {
-    fetch('/api/members', {
+    const apiRes = await fetch('/api/members', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...newMember, adminName: adminName || adminUid })
-    }).catch((err) => {
-      console.warn("Central server member registration write note:", err);
     });
-  } catch {}
+    if (apiRes.ok) {
+      // Confirmed saved on central database: safely remove from offline retry queue
+      removeFromSyncQueue(newMember.id);
+    }
+  } catch (err) {
+    console.warn("Central server member registration write note:", err);
+  }
 
   // 5. If online, attempt direct background sync with Cloud Firestore
   if (isEffectiveOnline()) {
@@ -742,14 +777,17 @@ export const updateMember = async (
 
   // Send directly to Central Server API
   try {
-    fetch(`/api/members/${encodeURIComponent(updatedMember.memberId)}`, {
+    const apiRes = await fetch(`/api/members/${encodeURIComponent(updatedMember.memberId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...updatedMember, adminName: adminName || adminUid })
-    }).catch((err) => {
-      console.warn("Central server member update note:", err);
     });
-  } catch {}
+    if (apiRes.ok) {
+      removeFromSyncQueue(updatedMember.id);
+    }
+  } catch (err) {
+    console.warn("Central server member update note:", err);
+  }
 
   // If online, perform direct write
   if (isEffectiveOnline()) {
@@ -812,14 +850,17 @@ export const softDeleteMember = async (
 
   // Send directly to Central Server API
   try {
-    fetch(`/api/members/${encodeURIComponent(softDeleted.memberId)}`, {
+    const apiRes = await fetch(`/api/members/${encodeURIComponent(softDeleted.memberId)}`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ adminName: adminName || adminUid })
-    }).catch((err) => {
-      console.warn("Central server member delete note:", err);
     });
-  } catch {}
+    if (apiRes.ok) {
+      removeFromSyncQueue(softDeleted.id);
+    }
+  } catch (err) {
+    console.warn("Central server member delete note:", err);
+  }
 
   if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, softDeleted.id);
@@ -872,11 +913,14 @@ export const restoreMember = async (
 
   // Send directly to Central Server API
   try {
-    fetch('/api/members', {
+    const apiRes = await fetch('/api/members', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...restored, adminName: adminName || adminUid })
-    }).catch(() => {});
+    });
+    if (apiRes.ok) {
+      removeFromSyncQueue(restored.id);
+    }
   } catch {}
 
   if (isEffectiveOnline()) {

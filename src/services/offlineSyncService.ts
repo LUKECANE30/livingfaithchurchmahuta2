@@ -222,8 +222,22 @@ export const clearCompletedSyncQueue = (): void => {
   notifyStatusChange();
 };
 
-// Helper to perform Firestore write with a strict timeout so UI never hangs
-const tryFirestoreWithTimeout = async (fn: () => Promise<any>, timeoutMs = 1200): Promise<boolean> => {
+// Fast fetch with abort signal to prevent network calls from hanging indefinitely
+const fetchWithTimeout = async (url: string, options: RequestInit, timeoutMs = 2500): Promise<Response> => {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    clearTimeout(id);
+    return res;
+  } catch (err) {
+    clearTimeout(id);
+    throw err;
+  }
+};
+
+// Helper to perform Firestore write with a strict timeout so UI and queue never hang
+const tryFirestoreWithTimeout = async (fn: () => Promise<any>, timeoutMs = 500): Promise<boolean> => {
   try {
     await Promise.race([
       fn(),
@@ -245,11 +259,11 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
     case 'RESTORE_MEMBER': {
       // 1. Central Server DB (shared across all admins)
       try {
-        const apiRes = await fetch('/api/members', {
+        const apiRes = await fetchWithTimeout('/api/members', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(item.payload)
-        });
+        }, 3000);
         if (apiRes.ok) {
           syncSucceeded = true;
           // Trigger Firestore write in background without blocking queue
@@ -261,18 +275,18 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
       // If server was unreachable, attempt Firestore with short timeout
       if (!syncSucceeded) {
         const docRef = doc(db, 'members', item.docId);
-        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 1500);
+        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 500);
       }
       break;
     }
 
     case 'DELETE_MEMBER': {
       try {
-        const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
+        const apiRes = await fetchWithTimeout(`/api/members/${encodeURIComponent(item.docId)}`, {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(item.payload || {})
-        });
+        }, 3000);
         if (apiRes.ok) {
           syncSucceeded = true;
           const docRef = doc(db, 'members', item.docId);
@@ -282,16 +296,16 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
 
       if (!syncSucceeded) {
         const docRef = doc(db, 'members', item.docId);
-        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 1500);
+        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 500);
       }
       break;
     }
 
     case 'HARD_DELETE_MEMBER': {
       try {
-        const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
+        const apiRes = await fetchWithTimeout(`/api/members/${encodeURIComponent(item.docId)}`, {
           method: 'DELETE'
-        });
+        }, 3000);
         if (apiRes.ok) {
           syncSucceeded = true;
           const docRef = doc(db, 'members', item.docId);
@@ -301,18 +315,18 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
 
       if (!syncSucceeded) {
         const docRef = doc(db, 'members', item.docId);
-        syncSucceeded = await tryFirestoreWithTimeout(() => deleteDoc(docRef), 1500);
+        syncSucceeded = await tryFirestoreWithTimeout(() => deleteDoc(docRef), 500);
       }
       break;
     }
 
     case 'UPDATE_SETTINGS': {
       try {
-        const apiRes = await fetch('/api/settings', {
+        const apiRes = await fetchWithTimeout('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(item.payload)
-        });
+        }, 3000);
         if (apiRes.ok) syncSucceeded = true;
       } catch {}
 
@@ -320,18 +334,18 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
       if (syncSucceeded) {
         setDoc(docRef, item.payload, { merge: true }).catch(() => {});
       } else {
-        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 1500);
+        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 500);
       }
       break;
     }
 
     case 'LOG_AUDIT': {
       try {
-        const apiRes = await fetch('/api/audit-logs', {
+        const apiRes = await fetchWithTimeout('/api/audit-logs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(item.payload)
-        });
+        }, 3000);
         if (apiRes.ok) syncSucceeded = true;
       } catch {}
 
@@ -339,7 +353,7 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
       if (syncSucceeded) {
         addDoc(logsRef, item.payload).catch(() => {});
       } else {
-        await tryFirestoreWithTimeout(() => addDoc(logsRef, item.payload), 1200);
+        await tryFirestoreWithTimeout(() => addDoc(logsRef, item.payload), 500);
         // Audit log is already saved in local storage, mark succeeded to prevent queue stagnation
         syncSucceeded = true;
       }

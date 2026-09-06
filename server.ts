@@ -190,11 +190,68 @@ app.get('/api/system/status', (req: CustomRequest, res: Response) => {
 });
 
 // Central Member Directory Endpoints (Shared Across All Administrators)
+// Keep track of connected SSE clients across all admin sessions for instant real-time synchronization
+const sseClients = new Set<Response>();
+
+const broadcastMemberEvent = (eventType: string, data: any) => {
+  const payload = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+};
+
+// Real-Time Server-Sent Events (SSE) Stream for Instant Multi-Admin Synchronization
+app.get('/api/members/events', (req: CustomRequest, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof (res as any).flushHeaders === 'function') {
+    (res as any).flushHeaders();
+  }
+
+  const allMembers = getAllMembers();
+  const activeMembers = allMembers.filter((m) => !m.isDeleted);
+
+  // Send initial connection snapshot
+  res.write(
+    `event: connected\ndata: ${JSON.stringify({
+      status: 'connected',
+      totalMembers: allMembers.length,
+      activeMembers: activeMembers.length,
+      timestamp: new Date().toISOString()
+    })}\n\n`
+  );
+
+  sseClients.add(res);
+
+  // Heartbeat ping every 15 seconds to keep the SSE tunnel alive
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    }
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    sseClients.delete(res);
+  });
+});
+
 app.get('/api/members', (req: CustomRequest, res: Response) => {
   const members = getAllMembers();
+  const active = members.filter((m) => !m.isDeleted);
   res.json({
     success: true,
     count: members.length,
+    activeCount: active.length,
     members,
     timestamp: new Date().toISOString(),
     requestId: req.requestId
@@ -225,6 +282,17 @@ app.post('/api/members', (req: CustomRequest, res: Response, next: NextFunction)
     }
     const adminName = req.body.adminName || req.body.createdBy || 'Administrator';
     const saved = upsertMember(payload, adminName);
+    
+    // Broadcast live event to all connected admin screens
+    const all = getAllMembers();
+    broadcastMemberEvent('members_updated', {
+      action: 'CREATED',
+      member: saved,
+      totalCount: all.length,
+      activeCount: all.filter((m) => !m.isDeleted).length,
+      timestamp: new Date().toISOString()
+    });
+
     res.status(201).json({
       success: true,
       member: saved,
@@ -245,6 +313,17 @@ app.put('/api/members/:id', (req: CustomRequest, res: Response, next: NextFuncti
       memberId: req.body.memberId || req.params.id
     };
     const saved = upsertMember(payload, adminName);
+
+    // Broadcast live event to all connected admin screens
+    const all = getAllMembers();
+    broadcastMemberEvent('members_updated', {
+      action: 'UPDATED',
+      member: saved,
+      totalCount: all.length,
+      activeCount: all.filter((m) => !m.isDeleted).length,
+      timestamp: new Date().toISOString()
+    });
+
     res.json({
       success: true,
       member: saved,
@@ -263,6 +342,17 @@ app.delete('/api/members/:id', (req: CustomRequest, res: Response, next: NextFun
     if (!deleted) {
       throw new NotFoundError(`Member with ID '${req.params.id}' was not found.`);
     }
+
+    // Broadcast live event to all connected admin screens
+    const all = getAllMembers();
+    broadcastMemberEvent('members_updated', {
+      action: 'DELETED',
+      member: deleted,
+      totalCount: all.length,
+      activeCount: all.filter((m) => !m.isDeleted).length,
+      timestamp: new Date().toISOString()
+    });
+
     res.json({
       success: true,
       member: deleted,
@@ -279,9 +369,22 @@ app.post('/api/members/sync', (req: CustomRequest, res: Response, next: NextFunc
   try {
     const { members: incoming, adminName } = req.body || {};
     const result = syncMembersBatch(Array.isArray(incoming) ? incoming : [], adminName);
+
+    if (result.newOrUpdated > 0) {
+      const active = result.members.filter((m) => !m.isDeleted);
+      broadcastMemberEvent('members_updated', {
+        action: 'BATCH_SYNC',
+        totalCount: result.totalCount,
+        activeCount: active.length,
+        newOrUpdated: result.newOrUpdated,
+        timestamp: new Date().toISOString()
+      });
+    }
+
     res.json({
       success: true,
       totalCount: result.totalCount,
+      activeCount: result.members.filter((m) => !m.isDeleted).length,
       newOrUpdated: result.newOrUpdated,
       members: result.members,
       timestamp: new Date().toISOString(),
