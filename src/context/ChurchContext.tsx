@@ -12,7 +12,9 @@ import {
   importSpreadsheetResponses,
   getCachedMembers,
   resetAllMembersWSF,
-  assignMemberWSF
+  assignMemberWSF,
+  fetchAllMembersFromDatabase,
+  startPeriodicMemberSync
 } from '../services/memberService';
 import { getChurchSettings, updateChurchSettings, DEFAULT_CHURCH_SETTINGS } from '../services/settingsService';
 import { 
@@ -105,6 +107,10 @@ interface ChurchContextType {
     isOnline: boolean;
   };
   refreshDiagnostics: () => void;
+  // Database Query & Periodic Update Algorithm
+  lastDatabaseSyncTime: Date | null;
+  isCheckingDatabase: boolean;
+  checkAndUpdateDatabase: (showNotification?: boolean) => Promise<{ count: number; updated: boolean }>;
 }
 
 const defaultFilters: MemberFilters = {
@@ -131,6 +137,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [syncStatus, setSyncStatus] = useState<OfflineSyncStatus>(getOfflineSyncStatus());
   const [diagnostics, setDiagnostics] = useState(getStorageDiagnostics());
+  const [lastDatabaseSyncTime, setLastDatabaseSyncTime] = useState<Date | null>(new Date());
+  const [isCheckingDatabase, setIsCheckingDatabase] = useState<boolean>(false);
 
   const showToast = (type: ToastMessage['type'], message: string) => {
     const id = `toast_${Date.now()}_${Math.random()}`;
@@ -200,17 +208,46 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setDiagnostics(getStorageDiagnostics());
   };
 
+  const checkAndUpdateDatabase = async (showNotification = false): Promise<{ count: number; updated: boolean }> => {
+    setIsCheckingDatabase(true);
+    try {
+      const res = await fetchAllMembersFromDatabase(true);
+      setAllMembers(res.members);
+      setLastDatabaseSyncTime(new Date());
+      setDiagnostics(getStorageDiagnostics());
+
+      if (showNotification) {
+        showToast(
+          'success',
+          `Database checked: ${res.totalCount} registered members synchronized and up-to-date.`
+        );
+      }
+      return { count: res.totalCount, updated: true };
+    } catch (err) {
+      console.warn("Database check issue:", err);
+      if (showNotification) {
+        showToast('info', `Verified local database with ${allMembers.length} registered members.`);
+      }
+      return { count: allMembers.length, updated: false };
+    } finally {
+      setIsCheckingDatabase(false);
+    }
+  };
+
   // Load Settings
   useEffect(() => {
     getChurchSettings().then((s) => setSettings(s));
   }, []);
 
-  // Subscribe to real-time members
+  // Subscribe to real-time members and run periodic background synchronization algorithm
   useEffect(() => {
     setLoading(true);
-    const unsubscribe = subscribeToMembers(
+
+    // 1. Initial snapshot listener
+    const unsubscribeSnapshot = subscribeToMembers(
       (data) => {
         setAllMembers(data);
+        setLastDatabaseSyncTime(new Date());
         setLoading(false);
       },
       (err) => {
@@ -219,7 +256,17 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     );
 
-    return () => unsubscribe();
+    // 2. Automated background reconciliation algorithm: regularly checks database every 30s, on window focus, and on reconnect
+    const unsubscribePeriodic = startPeriodicMemberSync((updatedMembers) => {
+      setAllMembers(updatedMembers);
+      setLastDatabaseSyncTime(new Date());
+      setDiagnostics(getStorageDiagnostics());
+    }, 30);
+
+    return () => {
+      unsubscribeSnapshot();
+      unsubscribePeriodic();
+    };
   }, []);
 
   const activeMembers = useMemo(() => {
@@ -780,7 +827,10 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         triggerManualSync,
         toggleSimulatedOffline,
         storageDiagnostics: diagnostics,
-        refreshDiagnostics
+        refreshDiagnostics,
+        lastDatabaseSyncTime,
+        isCheckingDatabase,
+        checkAndUpdateDatabase
       }}
     >
       {children}

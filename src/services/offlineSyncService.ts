@@ -257,40 +257,91 @@ export const processSyncQueue = async (): Promise<{ total: number; synced: numbe
 
     try {
       // Execute based on action and collection
+      let syncSucceeded = false;
+
       switch (item.action) {
         case 'CREATE_MEMBER':
         case 'UPDATE_MEMBER':
         case 'RESTORE_MEMBER': {
-          const docRef = doc(db, 'members', item.docId);
-          await setDoc(docRef, item.payload, { merge: true });
+          // Attempt server API persistence first
+          try {
+            const apiRes = await fetch('/api/members', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(item.payload)
+            });
+            if (apiRes.ok) syncSucceeded = true;
+          } catch {}
+
+          // Also attempt Firestore write
+          try {
+            const docRef = doc(db, 'members', item.docId);
+            await setDoc(docRef, item.payload, { merge: true });
+            syncSucceeded = true;
+          } catch (fsErr) {
+            if (!syncSucceeded) throw fsErr;
+          }
           break;
         }
 
         case 'DELETE_MEMBER': {
-          const docRef = doc(db, 'members', item.docId);
-          await setDoc(docRef, item.payload, { merge: true });
+          try {
+            const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
+              method: 'DELETE',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(item.payload || {})
+            });
+            if (apiRes.ok) syncSucceeded = true;
+          } catch {}
+
+          try {
+            const docRef = doc(db, 'members', item.docId);
+            await setDoc(docRef, item.payload, { merge: true });
+            syncSucceeded = true;
+          } catch (fsErr) {
+            if (!syncSucceeded) throw fsErr;
+          }
           break;
         }
 
         case 'HARD_DELETE_MEMBER': {
-          const docRef = doc(db, 'members', item.docId);
-          await deleteDoc(docRef);
+          try {
+            const apiRes = await fetch(`/api/members/${encodeURIComponent(item.docId)}`, {
+              method: 'DELETE'
+            });
+            if (apiRes.ok) syncSucceeded = true;
+          } catch {}
+
+          try {
+            const docRef = doc(db, 'members', item.docId);
+            await deleteDoc(docRef);
+            syncSucceeded = true;
+          } catch (fsErr) {
+            if (!syncSucceeded) throw fsErr;
+          }
           break;
         }
 
         case 'UPDATE_SETTINGS': {
-          const docRef = doc(db, 'churchSettings', item.docId || 'global');
-          await setDoc(docRef, item.payload, { merge: true });
+          try {
+            const docRef = doc(db, 'churchSettings', item.docId || 'global');
+            await setDoc(docRef, item.payload, { merge: true });
+            syncSucceeded = true;
+          } catch {}
           break;
         }
 
         case 'LOG_AUDIT': {
-          const logsRef = collection(db, 'auditLogs');
-          await addDoc(logsRef, item.payload);
+          try {
+            const logsRef = collection(db, 'auditLogs');
+            await addDoc(logsRef, item.payload);
+            syncSucceeded = true;
+          } catch {}
           break;
         }
 
         default:
+          syncSucceeded = true;
           break;
       }
 

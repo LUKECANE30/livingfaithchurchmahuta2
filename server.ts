@@ -1,6 +1,13 @@
 import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+import {
+  getAllMembers,
+  getMemberById,
+  upsertMember,
+  deleteMemberById,
+  syncMembersBatch
+} from './server/memberDb';
 
 const app = express();
 const PORT = 3000;
@@ -163,17 +170,122 @@ app.get('/api/health', (req: CustomRequest, res: Response) => {
 
 // System Status API
 app.get('/api/system/status', (req: CustomRequest, res: Response) => {
+  const members = getAllMembers();
   res.json({
     success: true,
     church: {
       name: 'Living Faith Church Mahuta, Kaduna',
       system: 'Church Membership & Workforce Management',
-      storageEngine: 'Offline-First Cloud Firestore with Local Synchronization',
-      securityProfile: 'Strict Safe-Error Shield Active'
+      storageEngine: 'Centralized Server Database + Multi-Admin Real-Time Sync',
+      securityProfile: 'Strict Safe-Error Shield Active',
+      totalMembers: members.length
     },
     timestamp: new Date().toISOString(),
     requestId: req.requestId
   });
+});
+
+// Central Member Directory Endpoints (Shared Across All Administrators)
+app.get('/api/members', (req: CustomRequest, res: Response) => {
+  const members = getAllMembers();
+  res.json({
+    success: true,
+    count: members.length,
+    members,
+    timestamp: new Date().toISOString(),
+    requestId: req.requestId
+  });
+});
+
+app.get('/api/members/:id', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const member = getMemberById(req.params.id);
+    if (!member) {
+      throw new NotFoundError(`Member with ID '${req.params.id}' was not found.`);
+    }
+    res.json({
+      success: true,
+      member,
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/members', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const payload = req.body;
+    if (!payload || !payload.fullName) {
+      throw new BadRequestError('Member payload must include a valid full name.');
+    }
+    const adminName = req.body.adminName || req.body.createdBy || 'Administrator';
+    const saved = upsertMember(payload, adminName);
+    res.status(201).json({
+      success: true,
+      member: saved,
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/members/:id', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const adminName = req.body.adminName || req.body.updatedBy || 'Administrator';
+    const payload = {
+      ...req.body,
+      id: req.params.id,
+      memberId: req.body.memberId || req.params.id
+    };
+    const saved = upsertMember(payload, adminName);
+    res.json({
+      success: true,
+      member: saved,
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/members/:id', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const adminName = req.body?.adminName || 'Administrator';
+    const deleted = deleteMemberById(req.params.id, adminName);
+    if (!deleted) {
+      throw new NotFoundError(`Member with ID '${req.params.id}' was not found.`);
+    }
+    res.json({
+      success: true,
+      member: deleted,
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Multi-Admin Database Reconciliation & Batch Synchronization Endpoint
+app.post('/api/members/sync', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const { members: incoming, adminName } = req.body || {};
+    const result = syncMembersBatch(Array.isArray(incoming) ? incoming : [], adminName);
+    res.json({
+      success: true,
+      totalCount: result.totalCount,
+      newOrUpdated: result.newOrUpdated,
+      members: result.members,
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Member Payload Server-Side Validation Route
@@ -370,7 +482,7 @@ app.use('/api', (err: unknown, req: CustomRequest, res: Response, next: NextFunc
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

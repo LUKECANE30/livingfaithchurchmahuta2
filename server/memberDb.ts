@@ -1,0 +1,231 @@
+import fs from 'fs';
+import path from 'path';
+
+export interface ServerMember {
+  id: string;
+  memberId: string;
+  fullName: string;
+  phoneNumber: string;
+  dateOfBirth: string;
+  gender?: string;
+  email?: string;
+  address?: string;
+  department?: string;
+  unit?: string;
+  membershipStatus?: string;
+  baptismStatus?: string;
+  maritalStatus?: string;
+  dateJoined?: string;
+  emergencyContact?: string;
+  emergencyContactPhone?: string;
+  photoURL?: string;
+  photoPath?: string;
+  notes?: string;
+  isDeleted: boolean;
+  deletedAt?: string | null;
+  deletedBy?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+}
+
+const DATA_DIR = path.join(process.cwd(), 'data');
+const DB_FILE = path.join(DATA_DIR, 'church_members_db.json');
+const SEED_FILE = path.join(DATA_DIR, 'seed_members.json');
+
+// In-memory cache for ultra-fast queries and thread safety
+let membersCache: ServerMember[] | null = null;
+
+export const sanitizeServerMember = (item: any): ServerMember => {
+  const memId = String(item.memberId || item.id || `LFCM-${String(Date.now()).slice(-6)}`).trim();
+  return {
+    id: memId,
+    memberId: memId,
+    fullName: String(item.fullName || '').trim(),
+    phoneNumber: String(item.phoneNumber || '').trim(),
+    dateOfBirth: String(item.dateOfBirth || ''),
+    gender: item.gender || 'Male',
+    email: String(item.email || '').trim(),
+    address: String(item.address || '').trim(),
+    department: String(item.department || '').trim(),
+    unit: String(item.unit || '').trim(),
+    membershipStatus: item.membershipStatus || 'Active',
+    baptismStatus: item.baptismStatus || 'Baptized',
+    maritalStatus: item.maritalStatus || 'Single',
+    dateJoined: item.dateJoined || '',
+    emergencyContact: String(item.emergencyContact || '').trim(),
+    emergencyContactPhone: String(item.emergencyContactPhone || '').trim(),
+    photoURL: item.photoURL || '',
+    photoPath: item.photoPath || '',
+    notes: String(item.notes || '').trim(),
+    isDeleted: Boolean(item.isDeleted),
+    deletedAt: item.deletedAt || null,
+    deletedBy: item.deletedBy || null,
+    createdAt: item.createdAt || new Date().toISOString(),
+    updatedAt: item.updatedAt || new Date().toISOString(),
+    createdBy: item.createdBy || 'Administrator',
+    updatedBy: item.updatedBy || 'Administrator'
+  };
+};
+
+const persistMembersToDisk = (list: ServerMember[]): void => {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(DB_FILE, JSON.stringify(list, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Failed to write church members to disk:', err);
+  }
+};
+
+export const initMembersDb = (): ServerMember[] => {
+  if (membersCache !== null) {
+    return membersCache;
+  }
+
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+
+    if (fs.existsSync(DB_FILE)) {
+      const raw = fs.readFileSync(DB_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        membersCache = parsed.map(sanitizeServerMember);
+        return membersCache;
+      }
+    }
+
+    // Seed from seed_members.json if DB file is absent or empty
+    let seedData: any[] = [];
+    if (fs.existsSync(SEED_FILE)) {
+      const rawSeed = fs.readFileSync(SEED_FILE, 'utf8');
+      seedData = JSON.parse(rawSeed);
+    }
+
+    membersCache = seedData.map(sanitizeServerMember);
+    persistMembersToDisk(membersCache);
+    return membersCache;
+  } catch (err) {
+    console.error('Error initializing member database:', err);
+    membersCache = [];
+    return membersCache;
+  }
+};
+
+export const getAllMembers = (): ServerMember[] => {
+  return initMembersDb();
+};
+
+export const getMemberById = (id: string): ServerMember | undefined => {
+  const list = getAllMembers();
+  const normalized = id.toLowerCase().trim();
+  return list.find((m) => m.id.toLowerCase() === normalized || m.memberId.toLowerCase() === normalized);
+};
+
+export const upsertMember = (data: any, adminName?: string): ServerMember => {
+  const current = getAllMembers();
+  const sanitized = sanitizeServerMember(data);
+  if (adminName && !sanitized.createdBy) {
+    sanitized.createdBy = adminName;
+  }
+  if (adminName) {
+    sanitized.updatedBy = adminName;
+  }
+  sanitized.updatedAt = new Date().toISOString();
+
+  const idx = current.findIndex(
+    (m) => m.id.toUpperCase() === sanitized.id.toUpperCase() || m.memberId.toUpperCase() === sanitized.memberId.toUpperCase()
+  );
+
+  let updatedList: ServerMember[];
+  if (idx >= 0) {
+    updatedList = [...current];
+    updatedList[idx] = {
+      ...current[idx],
+      ...sanitized,
+      createdAt: current[idx].createdAt || sanitized.createdAt
+    };
+  } else {
+    updatedList = [sanitized, ...current];
+  }
+
+  membersCache = updatedList;
+  persistMembersToDisk(updatedList);
+  return sanitized;
+};
+
+export const deleteMemberById = (id: string, adminName = 'Administrator'): ServerMember | null => {
+  const current = getAllMembers();
+  const normalized = id.toUpperCase().trim();
+  const idx = current.findIndex(
+    (m) => m.id.toUpperCase() === normalized || m.memberId.toUpperCase() === normalized
+  );
+
+  if (idx < 0) return null;
+
+  const target = current[idx];
+  const updated: ServerMember = {
+    ...target,
+    isDeleted: true,
+    deletedAt: new Date().toISOString(),
+    deletedBy: adminName,
+    updatedAt: new Date().toISOString(),
+    updatedBy: adminName
+  };
+
+  const updatedList = [...current];
+  updatedList[idx] = updated;
+  membersCache = updatedList;
+  persistMembersToDisk(updatedList);
+  return updated;
+};
+
+// Reconcile and synchronize incoming members from any admin client
+export const syncMembersBatch = (
+  incomingMembers: any[],
+  adminName?: string
+): { totalCount: number; newOrUpdated: number; members: ServerMember[] } => {
+  const current = getAllMembers();
+  const map = new Map<string, ServerMember>();
+
+  // Populate existing map
+  for (const m of current) {
+    map.set(m.memberId.toUpperCase(), m);
+  }
+
+  let newOrUpdatedCount = 0;
+
+  for (const raw of incomingMembers) {
+    if (!raw || (!raw.memberId && !raw.id)) continue;
+    const sanitized = sanitizeServerMember(raw);
+    const key = sanitized.memberId.toUpperCase();
+    const existing = map.get(key);
+
+    if (!existing) {
+      map.set(key, sanitized);
+      newOrUpdatedCount++;
+    } else {
+      // Check if client record is newer or has updates
+      const clientUpdated = new Date(sanitized.updatedAt || sanitized.createdAt || 0).getTime();
+      const serverUpdated = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+      if (clientUpdated > serverUpdated) {
+        map.set(key, { ...existing, ...sanitized });
+        newOrUpdatedCount++;
+      }
+    }
+  }
+
+  const mergedList = Array.from(map.values());
+  membersCache = mergedList;
+  persistMembersToDisk(mergedList);
+
+  return {
+    totalCount: mergedList.length,
+    newOrUpdated: newOrUpdatedCount,
+    members: mergedList
+  };
+};

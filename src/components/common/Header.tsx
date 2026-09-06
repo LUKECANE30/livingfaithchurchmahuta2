@@ -175,23 +175,32 @@ export const Header: React.FC<HeaderProps> = ({
                 </div>
 
                 <div className="py-1">
-                  {isSuperAdmin && (
-                    <button
-                      onClick={() => {
-                        setShowProfileMenu(false);
-                        setShowSuperAdminModal(true);
-                      }}
-                      className="w-full text-left px-4 py-2.5 text-xs text-amber-900 bg-amber-50/70 hover:bg-amber-100 flex items-center justify-between font-bold border-y border-amber-200/60"
-                    >
-                      <span className="flex items-center gap-2">
+                  <button
+                    id="open-admin-profile-modal-btn"
+                    onClick={() => {
+                      setShowProfileMenu(false);
+                      setShowSuperAdminModal(true);
+                    }}
+                    className={`w-full text-left px-4 py-2.5 text-xs flex items-center justify-between font-bold border-y ${
+                      isSuperAdmin 
+                        ? 'text-amber-900 bg-amber-50/70 hover:bg-amber-100 border-amber-200/60' 
+                        : 'text-slate-800 bg-slate-50/90 hover:bg-slate-100 border-slate-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      {isSuperAdmin ? (
                         <Crown className="w-4 h-4 text-amber-600" />
-                        Super Admin Profile & Roles
-                      </span>
-                      <span className="text-[10px] bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded font-black">
-                        Manage
-                      </span>
-                    </button>
-                  )}
+                      ) : (
+                        <ShieldCheck className="w-4 h-4 text-red-600" />
+                      )}
+                      {isSuperAdmin ? 'Super Admin Profile & Roles' : 'Admin Profile & Activity'}
+                    </span>
+                    <span className={`text-[10px] px-1.5 py-0.5 rounded font-black ${
+                      isSuperAdmin ? 'bg-amber-200 text-amber-900' : 'bg-red-100 text-red-800'
+                    }`}>
+                      {isSuperAdmin ? 'Manage' : 'View'}
+                    </span>
+                  </button>
 
                   {isSuperAdmin && (
                     <button

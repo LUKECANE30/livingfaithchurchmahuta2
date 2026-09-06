@@ -20,7 +20,8 @@ import {
   Layers,
   Clock,
   Radio,
-  ExternalLink
+  ExternalLink,
+  RefreshCw
 } from 'lucide-react';
 
 interface SuperAdminProfileModalProps {
@@ -39,7 +40,7 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
   onNavigateMember,
 }) => {
   const { adminProfile, isSuperAdmin, user } = useAuth();
-  const { members = [] } = useChurch();
+  const { members = [], checkAndUpdateDatabase, isCheckingDatabase, lastDatabaseSyncTime } = useChurch();
   const activeMembers = members;
 
   const [activeTab, setActiveTab] = useState<'members' | 'admins' | 'details'>('members');
@@ -181,6 +182,16 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
               </div>
             </div>
             <div className="shrink-0 flex items-center gap-2">
+              <button
+                id="admin-modal-check-db-btn"
+                type="button"
+                onClick={() => checkAndUpdateDatabase(true)}
+                disabled={isCheckingDatabase}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/40 rounded-xl text-xs font-bold transition-all disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingDatabase ? 'animate-spin' : ''}`} />
+                <span>{isCheckingDatabase ? 'Checking DB...' : 'Sync Database'}</span>
+              </button>
               <div className="bg-slate-900/80 border border-slate-700 px-3 py-1 rounded-xl text-center">
                 <span className="text-[10px] text-slate-400 block font-semibold">Total Synced</span>
                 <span className="text-emerald-400 font-black text-sm">{activeMembers.length} Members</span>
@@ -335,8 +346,9 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
                   <span>
                     Showing {displayedMembers.length} {memberFilter === 'mine' ? 'member(s) registered by you' : 'total church member(s)'}
                   </span>
-                  <span className="text-[11px] text-slate-400 font-mono">
-                    Cloud Firestore Real-Time Stream
+                  <span className="text-[11px] text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full font-medium border border-emerald-200 flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                    Central Database • Synchronized Across All Admins
                   </span>
                 </div>
 

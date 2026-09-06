@@ -227,16 +227,24 @@ export const notifyMemberUpdate = (type: 'CREATED' | 'UPDATED' | 'DELETED', memb
   }
 };
 
-// Subscribe to real-time members collection in Firestore
+// Subscribe to real-time members collection across all administrators
 export const subscribeToMembers = (
   callback: (members: Member[]) => void,
   onError?: (err: Error) => void
 ): Unsubscribe => {
   const membersRef = collection(db, MEMBERS_COLLECTION);
   
-  // Provide instant cached data first
+  // 1. Provide instant cached data immediately for zero perceived latency
   const initial = getCachedMembers();
   callback(initial);
+
+  // 2. Immediately trigger an initial active sync with the central server database
+  // to fetch any members registered by other administrators right away
+  fetchAllMembersFromDatabase().then((res) => {
+    if (res.members && res.members.length > 0) {
+      callback(res.members);
+    }
+  }).catch(() => {});
 
   // Multi-tab sync listener
   const handleTabBroadcast = () => {
@@ -284,16 +292,19 @@ export const subscribeToMembers = (
             callback(finalWithPending);
           }
         } else {
-          // If Firestore is empty, seed with initial members
-          seedInitialMembers().then(() => {
-            const seeded = getCachedMembers();
-            callback(seeded);
+          // If Firestore is empty, query central server or seed
+          fetchAllMembersFromDatabase().then((res) => {
+            callback(res.members);
           });
         }
       },
       (error) => {
-        console.warn("Firestore onSnapshot note (using local persistent storage):", error);
-        callback(getCachedMembers());
+        // Fallback to central server query and local storage
+        fetchAllMembersFromDatabase().then((res) => {
+          callback(res.members);
+        }).catch(() => {
+          callback(getCachedMembers());
+        });
         if (onError) onError(error);
       }
     );
@@ -309,7 +320,6 @@ export const subscribeToMembers = (
       }
     };
   } catch (err) {
-    console.warn("Firestore subscription note (using local persistent storage):", err);
     callback(getCachedMembers());
     return () => {
       if (syncChannel) {
@@ -336,6 +346,163 @@ export const seedInitialMembers = async (): Promise<void> => {
   } catch (error) {
     console.warn("Could not seed initial members to Firestore:", error);
   }
+};
+
+// Actively query and reconcile all registered members across all administrators
+export const fetchAllMembersFromDatabase = async (
+  forceSync = false
+): Promise<{ members: Member[]; totalCount: number; source: 'database' | 'firestore' | 'cache'; newOrUpdatedCount: number }> => {
+  let combinedMembers: Member[] = [];
+  let source: 'database' | 'firestore' | 'cache' = 'cache';
+  let newOrUpdatedCount = 0;
+
+  // 1. Reconcile with Central Church Database Server (Shared across all admins)
+  try {
+    const cached = getCachedMembers();
+    // Send cached records to the central server so any member registered on this admin's device is saved
+    const syncRes = await fetch('/api/members/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ members: cached })
+    });
+
+    if (syncRes.ok) {
+      const syncData = await syncRes.json();
+      if (syncData.success && Array.isArray(syncData.members)) {
+        combinedMembers = syncData.members.map(sanitizeMember);
+        source = 'database';
+        newOrUpdatedCount = syncData.newOrUpdated || 0;
+      }
+    } else {
+      // Fallback to GET /api/members
+      const getRes = await fetch('/api/members');
+      if (getRes.ok) {
+        const getData = await getRes.json();
+        if (getData.success && Array.isArray(getData.members)) {
+          combinedMembers = getData.members.map(sanitizeMember);
+          source = 'database';
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Central server database query note:", err);
+  }
+
+  // 2. Also check Cloud Firestore if online & available
+  try {
+    const membersRef = collection(db, MEMBERS_COLLECTION);
+    const snap = await Promise.race([
+      getDocs(membersRef),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000))
+    ]);
+
+    if (snap && !snap.empty) {
+      const dbMembers: Member[] = [];
+      snap.forEach((docSnap) => {
+        const data = docSnap.data() as Partial<Member>;
+        dbMembers.push(sanitizeMember({ ...data, id: docSnap.id, memberId: data.memberId || docSnap.id }));
+      });
+
+      const existingIds = new Set(combinedMembers.map((m) => (m.memberId || m.id || '').toUpperCase()));
+      for (const m of dbMembers) {
+        if (!existingIds.has((m.memberId || m.id || '').toUpperCase())) {
+          combinedMembers.push(m);
+          existingIds.add((m.memberId || m.id || '').toUpperCase());
+          newOrUpdatedCount++;
+        }
+      }
+      source = 'firestore';
+    }
+  } catch (error) {
+    // Cloud Firestore notice handled gracefully
+  }
+
+  // 3. If combined members found, merge with local pending changes and update cache
+  if (combinedMembers.length > 0) {
+    const finalWithPending = overlayPendingOfflineChanges(combinedMembers);
+    setCachedMembers(finalWithPending);
+    return {
+      members: finalWithPending,
+      totalCount: finalWithPending.length,
+      source,
+      newOrUpdatedCount
+    };
+  }
+
+  // 4. Fallback to local cache
+  const cached = getCachedMembers();
+  return {
+    members: cached,
+    totalCount: cached.length,
+    source: 'cache',
+    newOrUpdatedCount: 0
+  };
+};
+
+// Periodic database sync algorithm that regularly checks the database and updates the list
+export const startPeriodicMemberSync = (
+  onUpdate: (members: Member[]) => void,
+  intervalSeconds = 15
+): (() => void) => {
+  let isRunning = false;
+  let lastKnownFingerprint = '';
+
+  const computeFingerprint = (list: Member[]): string => {
+    return `${list.length}-${list.map((m) => `${m.memberId}:${m.updatedAt}:${m.isDeleted}`).join('|')}`;
+  };
+
+  const executeSync = async () => {
+    if (isRunning) return;
+    isRunning = true;
+    try {
+      const result = await fetchAllMembersFromDatabase();
+      const currentFingerprint = computeFingerprint(result.members);
+      if (currentFingerprint !== lastKnownFingerprint) {
+        lastKnownFingerprint = currentFingerprint;
+        onUpdate(result.members);
+      }
+    } catch {
+      // Ignore background sync errors
+    } finally {
+      isRunning = false;
+    }
+  };
+
+  // Initial immediate check
+  executeSync();
+
+  // Regular periodic interval (every 15 seconds)
+  const intervalId = setInterval(executeSync, intervalSeconds * 1000);
+
+  // Tab focus / visibility change trigger (when user returns to the tab)
+  const handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      executeSync();
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+
+  // Window focus trigger
+  const handleFocus = () => {
+    executeSync();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', executeSync);
+  }
+
+  return () => {
+    clearInterval(intervalId);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', executeSync);
+    }
+  };
 };
 
 // Generate next unique Member ID atomically
@@ -495,7 +662,18 @@ export const createMember = async (
     `Registered new member: ${newMember.fullName} (${newMember.memberId})`
   );
 
-  // 4. If online, attempt direct background sync with Cloud Firestore
+  // 4. Send directly to Central Server API (persists across all administrators immediately)
+  try {
+    fetch('/api/members', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...newMember, adminName: adminName || adminUid })
+    }).catch((err) => {
+      console.warn("Central server member registration write note:", err);
+    });
+  } catch {}
+
+  // 5. If online, attempt direct background sync with Cloud Firestore
   if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, newMember.id);
     setDoc(docRef, newMember, { merge: true }).catch((err) => {
@@ -562,6 +740,17 @@ export const updateMember = async (
     `Updated profile for: ${updatedMember.fullName} (${updatedMember.memberId})`
   );
 
+  // Send directly to Central Server API
+  try {
+    fetch(`/api/members/${encodeURIComponent(updatedMember.memberId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...updatedMember, adminName: adminName || adminUid })
+    }).catch((err) => {
+      console.warn("Central server member update note:", err);
+    });
+  } catch {}
+
   // If online, perform direct write
   if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, updatedMember.id);
@@ -621,6 +810,17 @@ export const softDeleteMember = async (
     `Soft-deleted member: ${softDeleted.fullName} (${softDeleted.memberId})`
   );
 
+  // Send directly to Central Server API
+  try {
+    fetch(`/api/members/${encodeURIComponent(softDeleted.memberId)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminName: adminName || adminUid })
+    }).catch((err) => {
+      console.warn("Central server member delete note:", err);
+    });
+  } catch {}
+
   if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, softDeleted.id);
     setDoc(docRef, softDeleted, { merge: true }).catch(() => {});
@@ -669,6 +869,15 @@ export const restoreMember = async (
     restored,
     `Restored member record: ${restored.fullName} (${restored.memberId})`
   );
+
+  // Send directly to Central Server API
+  try {
+    fetch('/api/members', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...restored, adminName: adminName || adminUid })
+    }).catch(() => {});
+  } catch {}
 
   if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, restored.id);

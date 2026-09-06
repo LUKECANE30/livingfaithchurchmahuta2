@@ -12,9 +12,11 @@ console.error = (...args: unknown[]) => {
     message.includes('Could not reach Cloud Firestore backend') ||
     message.includes("Backend didn't respond within 10 seconds") ||
     message.includes('PERMISSION_DENIED: Cloud Firestore API') ||
-    message.includes('@firebase/firestore')
+    message.includes('@firebase/firestore') ||
+    message.includes('failed to connect to websocket') ||
+    message.includes('[vite] failed to connect to websocket')
   ) {
-    console.warn('[Firestore Offline Notice]', ...args);
+    // Benign dev-environment websocket / offline notices
     return;
   }
   originalConsoleError.apply(console, args);

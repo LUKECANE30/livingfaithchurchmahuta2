@@ -51,7 +51,10 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
     members,
     stats,
     allDepartments,
-    allUnits
+    allUnits,
+    checkAndUpdateDatabase,
+    lastDatabaseSyncTime,
+    isCheckingDatabase
   } = useChurch();
 
   const { isSuperAdmin } = useAuth();
@@ -114,12 +117,34 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
           <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900">
             Church Members Directory
           </h2>
-          <p className="text-xs sm:text-sm text-slate-500 font-medium">
-            Search, filter, manage and export membership records
-          </p>
+          <div className="flex flex-wrap items-center gap-2 mt-1">
+            <span className="text-xs sm:text-sm text-slate-500 font-medium">
+              Search, filter, manage and export membership records
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-700">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              <span>Auto-updating list regularly</span>
+            </span>
+            {lastDatabaseSyncTime && (
+              <span className="text-[11px] text-slate-400 font-medium">
+                • Last verified: {lastDatabaseSyncTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center flex-wrap gap-2.5">
+          <button
+            id="members-check-database-btn"
+            onClick={() => checkAndUpdateDatabase(true)}
+            disabled={isCheckingDatabase}
+            className="bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-800 font-bold px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-xs transition-colors disabled:opacity-60"
+            title="Check the database for all registered members and update the list"
+          >
+            <RefreshCw className={`w-4 h-4 text-emerald-600 ${isCheckingDatabase ? 'animate-spin' : ''}`} />
+            <span>{isCheckingDatabase ? 'Checking Database...' : 'Check Database'}</span>
+          </button>
+
           <button
             id="members-sync-responses-btn"
             onClick={() => setShowCSVModal(true)}
