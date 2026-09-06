@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import { Member, Gender, MembershipStatus, BaptismStatus, MaritalStatus } from '../../types';
 import { compressImage, formatFileSize, getInitialsAvatar } from '../../lib/imageUtils';
 import { checkForDuplicates, uploadMemberPhoto, deleteMemberPhoto } from '../../services/memberService';
+import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
 import {
   UserPlus,
   Edit2,
@@ -355,7 +356,7 @@ export const MemberForm: React.FC<MemberFormProps> = ({
       );
       setErrors((prev) => ({ ...prev, photo: '' }));
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Photo processing failed.';
+      const msg = sanitizeErrorMessage(err, 'Photo processing failed. Please select a valid image.');
       setErrors((prev) => ({ ...prev, photo: msg }));
     } finally {
       setLoading(false);
@@ -473,7 +474,7 @@ export const MemberForm: React.FC<MemberFormProps> = ({
       }
     } catch (err: unknown) {
       console.error("Save error:", err);
-      const msg = err instanceof Error ? err.message : 'Failed to save member profile.';
+      const msg = sanitizeErrorMessage(err, 'Failed to save member profile.');
       showToast('error', msg);
     } finally {
       setLoading(false);

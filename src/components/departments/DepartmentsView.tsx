@@ -1000,10 +1000,10 @@ export const DepartmentsView: React.FC<DepartmentsViewProps> = ({ onNavigate }) 
         isOpen={showResetWSFModal}
         title="Reset All WSF Unit Assignments?"
         message="This action will clear the Winners Satellite Fellowship (WSF) unit assignment for ALL active and archived members in the database. Members and Super Admins will subsequently need to manually assign each member to their correct local WSF center. Are you sure you want to proceed?"
-        confirmLabel="Yes, Reset All WSF"
-        cancelLabel="Cancel"
-        confirmVariant="danger"
-        isLoading={isResettingWSF}
+        confirmText="Yes, Reset All WSF"
+        cancelText="Cancel"
+        isDestructive={true}
+        loading={isResettingWSF}
         onConfirm={handleConfirmResetWSF}
         onCancel={() => setShowResetWSFModal(false)}
       />

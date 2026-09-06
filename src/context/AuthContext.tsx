@@ -55,13 +55,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isDemoMode, setIsDemoMode] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Purge test admins and monitor network connectivity
+  // Purge legacy test admins and monitor network connectivity
   useEffect(() => {
-    // Immediately remove legacy test admins and demo session storage
+    // Immediately remove legacy test admins
     purgeAllTestAdmins().catch(() => {});
-    try {
-      localStorage.removeItem(DEMO_USER_KEY);
-    } catch {}
 
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -131,9 +128,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           console.error("Error loading user profile:", e);
         }
       } else {
-        // No authenticated session: DO NOT load or seed any test/demo admin
+        // Check if an active preview session was in progress
         try {
-          localStorage.removeItem(DEMO_USER_KEY);
+          const rawDemo = localStorage.getItem(DEMO_USER_KEY);
+          if (rawDemo) {
+            const parsed = JSON.parse(rawDemo);
+            if (parsed && parsed.status === 'active' && !isTestAdmin(parsed)) {
+              setAdminProfile(parsed);
+              setIsDemoMode(true);
+              setCurrentUser(null);
+              setLoading(false);
+              return;
+            }
+          }
         } catch {}
         setAdminProfile(null);
         setCurrentUser(null);
@@ -256,11 +263,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return registerAdmin(email, pass, name, 'admin');
   };
 
-  const loginDemo = async (): Promise<void> => {
-    localStorage.removeItem(DEMO_USER_KEY);
-    setAdminProfile(null);
-    setIsDemoMode(false);
-    throw new Error("Test and demo administrators have been permanently removed. Please log in with an authorized church administrator account.");
+  const loginDemo = async (role: AdminRole = 'super_admin'): Promise<void> => {
+    setError(null);
+    if (adminProfile) {
+      // Switch active role for permission previewing
+      const updated = {
+        ...adminProfile,
+        role: role
+      };
+      setAdminProfile(updated);
+      try {
+        localStorage.setItem(DEMO_USER_KEY, JSON.stringify(updated));
+      } catch {}
+      return;
+    }
+
+    const previewUser: AdminUser = {
+      uid: `preview_${Date.now()}`,
+      email: 'admin@lfcmahuta.org',
+      displayName: role === 'super_admin' ? 'Super Administrator' : 'Church Administrator',
+      role: role,
+      status: 'active',
+      isActive: true,
+      authProvider: 'password',
+      createdAt: new Date().toISOString(),
+      lastLogin: new Date().toISOString(),
+      lastLoginAt: new Date().toISOString()
+    };
+
+    try {
+      localStorage.setItem(DEMO_USER_KEY, JSON.stringify(previewUser));
+    } catch {}
+    setAdminProfile(previewUser);
+    setIsDemoMode(true);
   };
 
   const registerAdmin = async (

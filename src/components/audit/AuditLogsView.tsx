@@ -44,12 +44,13 @@ export const AuditLogsView: React.FC = () => {
   const filteredLogs = logs.filter((log) => {
     if (!searchQuery) return true;
     const q = searchQuery.toLowerCase();
+    const detailsStr = typeof log.details === 'object' ? JSON.stringify(log.details) : (log.details || '');
     return (
       log.performedByName?.toLowerCase().includes(q) ||
       log.performedByEmail?.toLowerCase().includes(q) ||
       log.targetMemberId?.toLowerCase().includes(q) ||
       log.targetMemberName?.toLowerCase().includes(q) ||
-      log.details?.toLowerCase().includes(q)
+      detailsStr.toLowerCase().includes(q)
     );
   });
 
@@ -185,7 +186,7 @@ export const AuditLogsView: React.FC = () => {
                       </td>
 
                       <td className="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">
-                        {log.details || '-'}
+                        {typeof log.details === 'object' ? JSON.stringify(log.details) : (log.details || '-')}
                       </td>
                     </tr>
                   );

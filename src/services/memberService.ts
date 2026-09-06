@@ -17,6 +17,12 @@ import { Member, DuplicateCheckResult } from '../types';
 import { getChurchSettings, updateChurchSettings } from './settingsService';
 import { logAuditEvent } from './auditService';
 import { IMPORTED_RESPONSES } from '../data/importedResponses';
+import { 
+  addToSyncQueue, 
+  getPendingSyncQueue, 
+  isEffectiveOnline, 
+  processSyncQueue 
+} from './offlineSyncService';
 
 const MEMBERS_COLLECTION = 'members';
 const LOCAL_MEMBERS_KEY = 'church_members_cache';
@@ -95,8 +101,49 @@ export const SEED_MEMBERS: Member[] = IMPORTED_RESPONSES.map((item, idx) => ({
 
 const WSF_RESET_MIGRATION_KEY = 'wsf_manual_assignment_reset_v2';
 
+// Overlay any pending offline queue items onto the member list so uncommitted offline changes take precedence
+export const overlayPendingOfflineChanges = (list: Member[]): Member[] => {
+  try {
+    const pending = getPendingSyncQueue().filter((q) => q.collectionName === 'members');
+    if (pending.length === 0) return list;
+
+    const result = [...list];
+    for (const item of pending) {
+      if (item.action === 'CREATE_MEMBER') {
+        const idx = result.findIndex((m) => m.id === item.docId || m.memberId === item.docId);
+        if (idx >= 0) {
+          result[idx] = sanitizeMember(item.payload);
+        } else {
+          result.unshift(sanitizeMember(item.payload));
+        }
+      } else if (item.action === 'UPDATE_MEMBER' || item.action === 'RESTORE_MEMBER') {
+        const idx = result.findIndex((m) => m.id === item.docId || m.memberId === item.docId);
+        if (idx >= 0) {
+          result[idx] = sanitizeMember({ ...result[idx], ...item.payload });
+        } else if (item.payload) {
+          result.unshift(sanitizeMember(item.payload));
+        }
+      } else if (item.action === 'DELETE_MEMBER') {
+        const idx = result.findIndex((m) => m.id === item.docId || m.memberId === item.docId);
+        if (idx >= 0) {
+          result[idx] = { ...result[idx], isDeleted: true, ...(item.payload || {}) };
+        }
+      } else if (item.action === 'HARD_DELETE_MEMBER') {
+        const idx = result.findIndex((m) => m.id === item.docId || m.memberId === item.docId);
+        if (idx >= 0) {
+          result.splice(idx, 1);
+        }
+      }
+    }
+    return result;
+  } catch {
+    return list;
+  }
+};
+
 // Read cached members locally with one-time reset of legacy auto-assigned WSF units
 export const getCachedMembers = (): Member[] => {
+  let baseList: Member[] = [];
   try {
     const raw = localStorage.getItem(LOCAL_MEMBERS_KEY);
     const hasReset = localStorage.getItem(WSF_RESET_MIGRATION_KEY);
@@ -125,7 +172,7 @@ export const getCachedMembers = (): Member[] => {
         }
 
         if (parsed.length >= SEED_MEMBERS.length) {
-          return parsed.map((m) => sanitizeMember(m));
+          baseList = parsed.map((m) => sanitizeMember(m));
         } else if (parsed.length > 0) {
           const existingIds = new Set(parsed.map((m: Partial<Member>) => (m.memberId || m.id || '').toUpperCase()));
           const merged = [...parsed.map(sanitizeMember)];
@@ -134,7 +181,7 @@ export const getCachedMembers = (): Member[] => {
               merged.push(sanitizeMember(s));
             }
           }
-          return merged;
+          baseList = merged;
         }
       }
     } else if (!hasReset) {
@@ -143,7 +190,12 @@ export const getCachedMembers = (): Member[] => {
   } catch {
     // ignore
   }
-  return SEED_MEMBERS.map((m) => sanitizeMember(m));
+
+  if (baseList.length === 0) {
+    baseList = SEED_MEMBERS.map((m) => sanitizeMember(m));
+  }
+
+  return overlayPendingOfflineChanges(baseList);
 };
 
 // Write members to cache
@@ -215,18 +267,21 @@ export const subscribeToMembers = (
           const missing = SEED_MEMBERS.filter((s) => !existingIds.has(s.memberId.toUpperCase()));
 
           if (missing.length > 0) {
-            const fullList = [...membersList, ...missing.map(sanitizeMember)];
+            const fullList = overlayPendingOfflineChanges([...membersList, ...missing.map(sanitizeMember)]);
             setCachedMembers(fullList);
             callback(fullList);
 
             // Sync missing members to Firestore in background
-            missing.forEach((m) => {
-              const docRef = doc(db, MEMBERS_COLLECTION, m.id);
-              setDoc(docRef, sanitizeMember(m), { merge: true }).catch(() => {});
-            });
+            if (isEffectiveOnline()) {
+              missing.forEach((m) => {
+                const docRef = doc(db, MEMBERS_COLLECTION, m.id);
+                setDoc(docRef, sanitizeMember(m), { merge: true }).catch(() => {});
+              });
+            }
           } else {
-            setCachedMembers(membersList);
-            callback(membersList);
+            const finalWithPending = overlayPendingOfflineChanges(membersList);
+            setCachedMembers(finalWithPending);
+            callback(finalWithPending);
           }
         } else {
           // If Firestore is empty, seed with initial members
@@ -422,7 +477,7 @@ export const createMember = async (
     updatedBy: adminName || adminUid || 'Administrator'
   });
 
-  // 1. Update local cache immediately for instant UI feedback
+  // 1. Update local cache immediately for instant UI feedback (Local store first)
   const cached = getCachedMembers();
   const filtered = cached.filter((m) => m.id !== newMember.id && m.memberId !== newMember.memberId);
   const updatedCache = [newMember, ...filtered];
@@ -431,19 +486,24 @@ export const createMember = async (
   // 2. Broadcast to concurrent tabs/windows
   notifyMemberUpdate('CREATED', newMember);
 
-  // 3. Persist directly to Cloud Firestore so all other Administrator profiles receive the update in real-time
-  const docRef = doc(db, MEMBERS_COLLECTION, newMember.id);
-  try {
-    await setDoc(docRef, newMember, { merge: true });
-  } catch (error) {
-    console.error("Critical Firestore write error when saving new member:", error);
-    // Retry once in background if initial write had network hiccup
-    setDoc(docRef, newMember, { merge: true }).catch((retryErr) => {
-      console.error("Firestore retry write also failed:", retryErr);
+  // 3. Add to offline sync queue (guarantees persistence and sync upon reconnection)
+  addToSyncQueue(
+    'CREATE_MEMBER',
+    'members',
+    newMember.id,
+    newMember,
+    `Registered new member: ${newMember.fullName} (${newMember.memberId})`
+  );
+
+  // 4. If online, attempt direct background sync with Cloud Firestore
+  if (isEffectiveOnline()) {
+    const docRef = doc(db, MEMBERS_COLLECTION, newMember.id);
+    setDoc(docRef, newMember, { merge: true }).catch((err) => {
+      console.warn("Firestore write queued for offline sync:", err);
     });
   }
 
-  // 4. Log audit event
+  // 5. Log audit event
   try {
     await logAuditEvent(
       'MEMBER_CREATED',
@@ -493,13 +553,21 @@ export const updateMember = async (
   // Broadcast to concurrent tabs/windows
   notifyMemberUpdate('UPDATED', updatedMember);
 
-  // Persist directly to Cloud Firestore so all administrator sessions synchronize
-  const docRef = doc(db, MEMBERS_COLLECTION, updatedMember.id);
-  try {
-    await setDoc(docRef, updatedMember, { merge: true });
-  } catch (error) {
-    console.error("Firestore update failed when updating member:", error);
-    setDoc(docRef, updatedMember, { merge: true }).catch(() => {});
+  // Add to offline sync queue
+  addToSyncQueue(
+    'UPDATE_MEMBER',
+    'members',
+    updatedMember.id,
+    updatedMember,
+    `Updated profile for: ${updatedMember.fullName} (${updatedMember.memberId})`
+  );
+
+  // If online, perform direct write
+  if (isEffectiveOnline()) {
+    const docRef = doc(db, MEMBERS_COLLECTION, updatedMember.id);
+    setDoc(docRef, updatedMember, { merge: true }).catch((err) => {
+      console.warn("Firestore update queued for background sync:", err);
+    });
   }
 
   try {
@@ -544,11 +612,18 @@ export const softDeleteMember = async (
   setCachedMembers(updatedCache);
   notifyMemberUpdate('DELETED', softDeleted);
 
-  try {
+  // Add to offline sync queue
+  addToSyncQueue(
+    'DELETE_MEMBER',
+    'members',
+    softDeleted.id,
+    softDeleted,
+    `Soft-deleted member: ${softDeleted.fullName} (${softDeleted.memberId})`
+  );
+
+  if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, softDeleted.id);
-    await setDoc(docRef, softDeleted, { merge: true });
-  } catch (error) {
-    console.warn("Firestore soft delete note, applying to local cache:", error);
+    setDoc(docRef, softDeleted, { merge: true }).catch(() => {});
   }
 
   await logAuditEvent(
@@ -586,11 +661,18 @@ export const restoreMember = async (
   setCachedMembers(updatedCache);
   notifyMemberUpdate('UPDATED', restored);
 
-  try {
+  // Add to offline sync queue
+  addToSyncQueue(
+    'RESTORE_MEMBER',
+    'members',
+    restored.id,
+    restored,
+    `Restored member record: ${restored.fullName} (${restored.memberId})`
+  );
+
+  if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, restored.id);
-    await setDoc(docRef, restored, { merge: true });
-  } catch (error) {
-    console.warn("Firestore restore note:", error);
+    setDoc(docRef, restored, { merge: true }).catch(() => {});
   }
 
   await logAuditEvent(
@@ -617,15 +699,24 @@ export const hardDeleteMember = async (
     await deleteMemberPhoto(member.photoPath);
   }
 
-  try {
-    const docRef = doc(db, MEMBERS_COLLECTION, memberId);
-    await deleteDoc(docRef);
-  } catch (error) {
-    console.warn("Firestore hard delete error:", error);
-  }
-
+  // Remove from local cache immediately
   const filtered = cached.filter((m) => m.memberId !== memberId && m.id !== memberId);
   setCachedMembers(filtered);
+  notifyMemberUpdate('DELETED', member || ({ id: memberId, memberId } as any));
+
+  // Add to offline sync queue
+  addToSyncQueue(
+    'HARD_DELETE_MEMBER',
+    'members',
+    memberId,
+    null,
+    `Permanently removed member: ${member?.fullName || memberId}`
+  );
+
+  if (isEffectiveOnline()) {
+    const docRef = doc(db, MEMBERS_COLLECTION, memberId);
+    deleteDoc(docRef).catch(() => {});
+  }
 
   if (member) {
     await logAuditEvent(

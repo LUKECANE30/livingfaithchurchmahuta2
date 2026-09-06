@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import { getStorage, FirebaseStorage } from 'firebase/storage';
 import firebaseConfigJson from '../../firebase-applet-config.json';
+import { sanitizeErrorMessage } from './errorSanitizer';
 
 const metaEnv = (import.meta as unknown as { env?: Record<string, string> }).env || {};
 
@@ -135,9 +136,9 @@ export const formatFirebaseError = (error: unknown): string => {
     case 'storage/quota-exceeded':
       return "Storage quota exceeded. Please contact your system administrator.";
     default:
-      if (message.includes("offline")) {
+      if (message.toLowerCase().includes("offline")) {
         return "You are currently offline. Changes will sync once internet connection is restored.";
       }
-      return message || "An unexpected error occurred. Please try again.";
+      return sanitizeErrorMessage(error, "An unexpected error occurred. Please try again.");
   }
 };

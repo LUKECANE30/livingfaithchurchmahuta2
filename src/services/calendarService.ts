@@ -1,4 +1,5 @@
 import { consumeRateLimit } from '../lib/rateLimiter';
+import { sanitizeErrorMessage } from '../lib/errorSanitizer';
 import firebaseConfigJson from '../../firebase-applet-config.json';
 
 // Google Calendar & OAuth Integration Service for Living Faith Church Birthday Celebrants
@@ -265,8 +266,9 @@ export const fetchMonthBirthdayEvents = async (
       clearCalendarToken();
       throw new Error('Google Calendar authorization expired. Please reconnect your account.');
     }
-    const errBody = await res.text();
-    throw new Error(`Failed to fetch events from Google Calendar: ${errBody}`);
+    const errBody = await res.text().catch(() => '');
+    console.warn('Google Calendar fetch error:', errBody);
+    throw new Error('Failed to retrieve events from Google Calendar. Please check your connection.');
   }
 
   const data = await res.json();
@@ -402,8 +404,9 @@ export const createBirthdayCalendarEvent = async (
       clearCalendarToken();
       throw new Error('Google authorization expired. Please reconnect your account.');
     }
-    const errText = await response.text();
-    throw new Error(`Failed to create calendar event for ${member.fullName}: ${errText}`);
+    const errText = await response.text().catch(() => '');
+    console.warn(`Failed to create calendar event for ${member.fullName}:`, errText);
+    throw new Error(`Failed to create calendar event for ${member.fullName}. Please check connection.`);
   }
 
   const created = await response.json();
@@ -559,7 +562,8 @@ export const syncMonthBirthdaysToCalendar = async (
       }
     } catch (err) {
       result.failedCount++;
-      result.errors.push(`${celebrant.fullName}: ${err instanceof Error ? err.message : String(err)}`);
+      const safeMsg = sanitizeErrorMessage(err, 'Failed to schedule calendar reminder');
+      result.errors.push(`${celebrant.fullName}: ${safeMsg}`);
     }
   }
 

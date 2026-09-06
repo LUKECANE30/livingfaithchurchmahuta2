@@ -118,3 +118,34 @@ export interface DuplicateCheckResult {
   matches: Member[];
   matchedField?: 'phoneNumber' | 'fullName' | 'email';
 }
+
+export type SyncAction =
+  | 'CREATE_MEMBER'
+  | 'UPDATE_MEMBER'
+  | 'DELETE_MEMBER'
+  | 'RESTORE_MEMBER'
+  | 'HARD_DELETE_MEMBER'
+  | 'UPDATE_SETTINGS'
+  | 'LOG_AUDIT';
+
+export interface SyncQueueItem {
+  id: string;
+  action: SyncAction;
+  collectionName: 'members' | 'churchSettings' | 'auditLogs';
+  docId: string;
+  payload: any;
+  timestamp: number;
+  retryCount: number;
+  status: 'pending' | 'syncing' | 'failed' | 'synced';
+  description: string;
+  lastError?: string;
+}
+
+export interface OfflineSyncStatus {
+  isOnline: boolean;
+  isSyncing: boolean;
+  pendingCount: number;
+  lastSyncTime: string | null;
+  queue: SyncQueueItem[];
+  isSimulatedOffline: boolean;
+}

@@ -28,6 +28,7 @@ interface SuperAdminProfileModalProps {
   onClose: () => void;
   onNavigateToConsole?: () => void;
   onSelectMember?: (member: Member) => void;
+  onNavigateMember?: (memberId: string) => void;
 }
 
 export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
@@ -35,9 +36,11 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
   onClose,
   onNavigateToConsole,
   onSelectMember,
+  onNavigateMember,
 }) => {
   const { adminProfile, isSuperAdmin, user } = useAuth();
-  const { allMembers, activeMembers, setSelectedMember } = useChurch();
+  const { members = [] } = useChurch();
+  const activeMembers = members;
 
   const [activeTab, setActiveTab] = useState<'members' | 'admins' | 'details'>('members');
   const [memberFilter, setMemberFilter] = useState<'all' | 'mine'>('all');
@@ -84,8 +87,8 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
   const handleOpenMember = (member: Member) => {
     if (onSelectMember) {
       onSelectMember(member);
-    } else {
-      setSelectedMember(member);
+    } else if (onNavigateMember) {
+      onNavigateMember(member.id);
     }
     onClose();
   };

@@ -3,6 +3,7 @@ import { useChurch } from '../../context/ChurchContext';
 import { useAuth } from '../../context/AuthContext';
 import { IMPORTED_RESPONSES } from '../../data/importedResponses';
 import { useRateLimit } from '../../hooks/useRateLimit';
+import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
 import {
   Upload,
   FileSpreadsheet,
@@ -83,7 +84,7 @@ export const CSVImportModal: React.FC<CSVImportModalProps> = ({ isOpen, onClose 
         setImportSummary(res);
         showToast('success', `Imported records from ${file.name}`);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Error processing CSV';
+        const msg = sanitizeErrorMessage(err, 'Error processing CSV spreadsheet file.');
         showToast('error', msg);
       } finally {
         setIsProcessing(false);

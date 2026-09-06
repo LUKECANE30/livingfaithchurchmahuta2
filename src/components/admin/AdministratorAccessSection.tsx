@@ -12,6 +12,7 @@ import {
   isTestAdmin
 } from '../../services/adminService';
 import { ConfirmModal } from '../common/ConfirmModal';
+import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
 import {
   Shield,
   ShieldCheck,
@@ -47,7 +48,7 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
   highlightAdminUid
 }) => {
   const { isSuperAdmin, adminProfile, user } = useAuth();
-  const { showToast, activeMembers } = useChurch();
+  const { showToast, members = [] } = useChurch();
 
   const [admins, setAdmins] = useState<AdminUser[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -139,7 +140,7 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
         `Configured ${targetName}'s role to ${newRoleSelection === 'super_admin' ? 'Super Administrator' : 'Standard Admin'}. Database updated.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Role configuration failed.';
+      const msg = sanitizeErrorMessage(err, 'Role configuration failed.');
       showToast('error', msg);
     } finally {
       setUpdatingUid(null);
@@ -166,7 +167,7 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
         `Administrator account for ${targetAdmin.displayName} is now ${newActive ? 'Active' : 'Disabled'}.`
       );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Status update failed.';
+      const msg = sanitizeErrorMessage(err, 'Status update failed.');
       showToast('error', msg);
     } finally {
       setUpdatingUid(null);
@@ -191,7 +192,7 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
       showToast('success', `Administrator record for ${adminToDelete.displayName} removed from Database.`);
       setAdminToDelete(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to delete administrator.';
+      const msg = sanitizeErrorMessage(err, 'Failed to delete administrator record.');
       showToast('error', msg);
     } finally {
       setIsDeleting(false);
@@ -226,7 +227,7 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
         setNewName('');
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to authorize administrator.';
+      const msg = sanitizeErrorMessage(err, 'Failed to authorize administrator.');
       showToast('error', msg);
     } finally {
       setIsSubmitting(false);
@@ -305,7 +306,7 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
             <span className="text-slate-400 text-[11px] block font-semibold uppercase">Members Synced</span>
             <span className="text-white font-black text-base mt-0.5 flex items-center gap-1.5">
               <Sparkles className="w-4 h-4 text-amber-400" />
-              <span>{activeMembers.length}</span>
+              <span>{members.length}</span>
             </span>
           </div>
 
@@ -597,6 +598,25 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
                             <XCircle className="w-3.5 h-3.5 text-rose-600" />
                           )}
                           <span>{adm.isActive !== false ? 'Active' : 'Disabled'}</span>
+                        </span>
+                      </td>
+
+                      {/* Registrations */}
+                      <td className="py-3 px-4">
+                        <span className="inline-flex items-center gap-1 font-bold text-xs text-slate-700 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
+                          {
+                            members.filter((m) => {
+                              const creator = (m.createdBy || '').toLowerCase();
+                              const admName = (adm.displayName || '').toLowerCase();
+                              const admEmail = (adm.email || '').toLowerCase();
+                              const admUid = (adm.uid || '').toLowerCase();
+                              return (
+                                (admName && creator.includes(admName)) ||
+                                (admEmail && creator.includes(admEmail)) ||
+                                (admUid && creator.includes(admUid))
+                              );
+                            }).length
+                          } records
                         </span>
                       </td>
 

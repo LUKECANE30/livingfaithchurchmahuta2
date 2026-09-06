@@ -1,0 +1,390 @@
+import express, { Request, Response, NextFunction } from 'express';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+
+const app = express();
+const PORT = 3000;
+
+// ==========================================
+// 1. Structured API Error Hierarchy & Classes
+// ==========================================
+
+export class ApiError extends Error {
+  public readonly statusCode: number;
+  public readonly errorCode: string;
+  public readonly details?: Record<string, string>;
+  public readonly isOperational: boolean;
+
+  constructor(
+    statusCode: number,
+    errorCode: string,
+    userMessage: string,
+    details?: Record<string, string>
+  ) {
+    super(userMessage);
+    this.name = 'ApiError';
+    this.statusCode = statusCode;
+    this.errorCode = errorCode;
+    this.details = details;
+    this.isOperational = true;
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
+export class BadRequestError extends ApiError {
+  constructor(message = 'Invalid request parameters', details?: Record<string, string>) {
+    super(400, 'BAD_REQUEST', message, details);
+  }
+}
+
+export class UnauthorizedError extends ApiError {
+  constructor(message = 'Authentication credentials are required to access this resource') {
+    super(401, 'UNAUTHORIZED', message);
+  }
+}
+
+export class ForbiddenError extends ApiError {
+  constructor(message = 'You do not have permission to perform this action') {
+    super(403, 'FORBIDDEN', message);
+  }
+}
+
+export class NotFoundError extends ApiError {
+  constructor(message = 'The requested resource was not found') {
+    super(404, 'NOT_FOUND', message);
+  }
+}
+
+export class ValidationError extends ApiError {
+  constructor(message = 'Validation failed for one or more fields', details?: Record<string, string>) {
+    super(422, 'VALIDATION_ERROR', message, details);
+  }
+}
+
+export class RateLimitError extends ApiError {
+  constructor(message = 'Too many requests. Please wait a moment before trying again.') {
+    super(429, 'RATE_LIMITED', message);
+  }
+}
+
+export class InternalServerError extends ApiError {
+  constructor(message = 'An unexpected internal server error occurred') {
+    super(500, 'INTERNAL_SERVER_ERROR', message);
+  }
+}
+
+// ==========================================
+// 2. Correlation / Request ID Middleware
+// ==========================================
+
+interface CustomRequest extends Request {
+  requestId?: string;
+  startTime?: number;
+}
+
+app.use((req: CustomRequest, res: Response, next: NextFunction) => {
+  const reqIdHeader = req.headers['x-request-id'];
+  const requestId = (typeof reqIdHeader === 'string' && reqIdHeader.trim())
+    ? reqIdHeader.trim()
+    : `req_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 8)}`;
+  
+  req.requestId = requestId;
+  req.startTime = Date.now();
+  res.setHeader('X-Request-Id', requestId);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
+
+// ==========================================
+// 3. Body Parsers with Safe JSON Syntax Shield
+// ==========================================
+
+app.use(express.json({ limit: '5mb' }));
+
+// Intercept Body-Parser Malformed JSON Syntax Errors
+// Never expose SyntaxError stack trace or raw parser message
+app.use((err: unknown, req: CustomRequest, res: Response, next: NextFunction) => {
+  if (err instanceof SyntaxError && 'status' in err && (err as { status: number }).status === 400 && 'body' in err) {
+    const requestId = req.requestId || 'req_unknown';
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'MALFORMED_JSON_PAYLOAD',
+        message: 'The request body could not be parsed. Please verify the JSON syntax format.'
+      },
+      timestamp: new Date().toISOString(),
+      requestId
+    });
+    return;
+  }
+  next(err);
+});
+
+app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+
+// ==========================================
+// 4. Safe JSON Response Helper
+// ==========================================
+
+export const sendSafeError = (
+  res: Response,
+  statusCode: number,
+  errorCode: string,
+  userMessage: string,
+  details?: Record<string, string>,
+  requestId?: string
+) => {
+  res.status(statusCode).json({
+    success: false,
+    error: {
+      code: errorCode,
+      message: userMessage,
+      ...(details ? { details } : {})
+    },
+    timestamp: new Date().toISOString(),
+    ...(requestId ? { requestId } : {})
+  });
+};
+
+// ==========================================
+// 5. Structured API Routes
+// ==========================================
+
+// Health Check API
+app.get('/api/health', (req: CustomRequest, res: Response) => {
+  res.json({
+    success: true,
+    status: 'healthy',
+    environment: process.env.NODE_ENV || 'development',
+    timestamp: new Date().toISOString(),
+    requestId: req.requestId
+  });
+});
+
+// System Status API
+app.get('/api/system/status', (req: CustomRequest, res: Response) => {
+  res.json({
+    success: true,
+    church: {
+      name: 'Living Faith Church Mahuta, Kaduna',
+      system: 'Church Membership & Workforce Management',
+      storageEngine: 'Offline-First Cloud Firestore with Local Synchronization',
+      securityProfile: 'Strict Safe-Error Shield Active'
+    },
+    timestamp: new Date().toISOString(),
+    requestId: req.requestId
+  });
+});
+
+// Member Payload Server-Side Validation Route
+app.post('/api/members/validate', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const { fullName, phoneNumber, dateOfBirth, email } = req.body || {};
+    const fieldErrors: Record<string, string> = {};
+
+    if (!fullName || typeof fullName !== 'string' || fullName.trim().length < 3) {
+      fieldErrors.fullName = 'Full Name is required and must contain at least 3 characters.';
+    }
+
+    if (!phoneNumber || typeof phoneNumber !== 'string' || phoneNumber.replace(/\D/g, '').length < 8) {
+      fieldErrors.phoneNumber = 'A valid phone number with at least 8 digits is required.';
+    }
+
+    if (!dateOfBirth || typeof dateOfBirth !== 'string') {
+      fieldErrors.dateOfBirth = 'Date of birth is required.';
+    } else {
+      const parsedDob = new Date(dateOfBirth);
+      if (isNaN(parsedDob.getTime()) || parsedDob > new Date()) {
+        fieldErrors.dateOfBirth = 'Date of birth must be a valid past date.';
+      }
+    }
+
+    if (email && typeof email === 'string' && email.trim()) {
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (!emailRegex.test(email.trim())) {
+        fieldErrors.email = 'Please provide a valid email format.';
+      }
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new ValidationError('Validation failed for one or more member profile fields.', fieldErrors);
+    }
+
+    res.json({
+      success: true,
+      message: 'Member data passed server-side schema validation.',
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Audit Event Ingestion & Verification
+app.post('/api/audit/verify', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const { eventType, adminUid, actionDescription } = req.body || {};
+
+    if (!eventType || typeof eventType !== 'string') {
+      throw new BadRequestError('Audit eventType is required.');
+    }
+    if (!adminUid || typeof adminUid !== 'string') {
+      throw new UnauthorizedError('Administrator identity is required for audit event verification.');
+    }
+    if (!actionDescription || typeof actionDescription !== 'string') {
+      throw new BadRequestError('Audit actionDescription is required.');
+    }
+
+    res.json({
+      success: true,
+      verified: true,
+      loggedAt: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Safe Error Simulation Endpoint (for verifying structured safe errors)
+app.get('/api/test/simulate-error', (req: CustomRequest, res: Response, next: NextFunction) => {
+  const type = req.query.type as string;
+  try {
+    if (type === 'bad-request') {
+      throw new BadRequestError('Simulation: Missing mandatory query parameter.');
+    } else if (type === 'unauthorized') {
+      throw new UnauthorizedError('Simulation: Administrator session expired.');
+    } else if (type === 'forbidden') {
+      throw new ForbiddenError('Simulation: Super Administrator role required.');
+    } else if (type === 'validation') {
+      throw new ValidationError('Simulation: Validation failed.', { field: 'Field is invalid' });
+    } else if (type === 'rate-limit') {
+      throw new RateLimitError('Simulation: Too many attempts.');
+    } else {
+      // Simulate raw unexpected crash / runtime error
+      throw new Error('SIMULATED_INTERNAL_DATABASE_CRASH: connection refused at /internal/db.ts:42');
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ==========================================
+// 6. 404 Handler for Unknown API Endpoints
+// ==========================================
+
+app.all('/api/*', (req: CustomRequest, res: Response) => {
+  const requestId = req.requestId || 'req_unknown';
+  res.status(404).json({
+    success: false,
+    error: {
+      code: 'API_ENDPOINT_NOT_FOUND',
+      message: `The requested endpoint '${req.method} ${req.path}' was not found on this server.`
+    },
+    timestamp: new Date().toISOString(),
+    requestId
+  });
+});
+
+// ==========================================
+// 7. Centralized Structured Error Handler for API
+// ==========================================
+// CRITICAL: NEVER EXPOSE STACK TRACE TO CLIENT!
+
+app.use('/api', (err: unknown, req: CustomRequest, res: Response, next: NextFunction) => {
+  const requestId = req.requestId || 'req_unknown';
+
+  // Server-side logging for diagnostics ONLY (never forwarded to client)
+  if (err instanceof Error) {
+    console.error(`[API Error][${requestId}]`, {
+      name: err.name,
+      message: err.message,
+      stack: err.stack,
+      path: req.path,
+      method: req.method
+    });
+  } else {
+    console.error(`[API Error][${requestId}] Unknown error:`, err);
+  }
+
+  // Handle known operational ApiErrors
+  if (err instanceof ApiError) {
+    res.status(err.statusCode).json({
+      success: false,
+      error: {
+        code: err.errorCode,
+        message: err.message,
+        ...(err.details ? { details: err.details } : {})
+      },
+      timestamp: new Date().toISOString(),
+      requestId
+    });
+    return;
+  }
+
+  // Handle standard 400/401/403/404/500 errors with status properties
+  const errObj = err as Record<string, unknown>;
+  const statusCode = typeof errObj?.statusCode === 'number'
+    ? errObj.statusCode
+    : typeof errObj?.status === 'number'
+    ? errObj.status
+    : 500;
+
+  let safeCode = 'INTERNAL_SERVER_ERROR';
+  let safeMessage = 'An unexpected server error occurred. Please try again later.';
+
+  if (statusCode === 400) {
+    safeCode = 'BAD_REQUEST';
+    safeMessage = 'The request could not be processed due to invalid parameters.';
+  } else if (statusCode === 401) {
+    safeCode = 'UNAUTHORIZED';
+    safeMessage = 'Authentication is required to perform this action.';
+  } else if (statusCode === 403) {
+    safeCode = 'FORBIDDEN';
+    safeMessage = 'You do not have administrative permission for this resource.';
+  } else if (statusCode === 404) {
+    safeCode = 'NOT_FOUND';
+    safeMessage = 'The requested resource could not be found.';
+  } else if (statusCode === 429) {
+    safeCode = 'RATE_LIMITED';
+    safeMessage = 'Too many requests. Please wait a moment before trying again.';
+  }
+
+  // STRICT SAFETY: No stack trace, no raw error body, no internal paths
+  res.status(statusCode).json({
+    success: false,
+    error: {
+      code: safeCode,
+      message: safeMessage
+    },
+    timestamp: new Date().toISOString(),
+    requestId
+  });
+});
+
+// ==========================================
+// 8. Vite Middleware (Dev) & Static Serving (Prod)
+// ==========================================
+
+async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Church Management System server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

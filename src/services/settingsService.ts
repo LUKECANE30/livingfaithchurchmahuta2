@@ -1,6 +1,7 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { ChurchSettings } from '../types';
+import { addToSyncQueue, isEffectiveOnline } from './offlineSyncService';
 
 export const DEFAULT_DEPARTMENTS = [
   "Media / Technical Crew",
@@ -160,13 +161,21 @@ export const updateChurchSettings = async (settings: Partial<ChurchSettings>): P
     ...settings,
   };
 
-  try {
-    const docRef = doc(db, 'churchSettings', SETTINGS_DOC_ID);
-    await setDoc(docRef, updated, { merge: true });
-  } catch (error) {
-    console.warn("Firestore settings update offline/error, updating local cache:", error);
+  // 1. Save to local device storage first
+  localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(updated));
+
+  // 2. Add to offline sync queue
+  addToSyncQueue('UPDATE_SETTINGS', 'churchSettings', SETTINGS_DOC_ID, updated, 'Updated church configurations & parameters');
+
+  // 3. If online, attempt direct write
+  if (isEffectiveOnline()) {
+    try {
+      const docRef = doc(db, 'churchSettings', SETTINGS_DOC_ID);
+      await setDoc(docRef, updated, { merge: true });
+    } catch (error) {
+      console.warn("Firestore settings update offline/deferred:", error);
+    }
   }
 
-  localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(updated));
   return updated;
 };

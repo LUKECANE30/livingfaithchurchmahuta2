@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState, useMemo } from 'react';
-import { Member, ChurchSettings, MemberFilters } from '../types';
+import { Member, ChurchSettings, MemberFilters, OfflineSyncStatus } from '../types';
 import { 
   subscribeToMembers, 
   createMember, 
@@ -15,6 +15,14 @@ import {
   assignMemberWSF
 } from '../services/memberService';
 import { getChurchSettings, updateChurchSettings, DEFAULT_CHURCH_SETTINGS } from '../services/settingsService';
+import { 
+  subscribeToOfflineSync, 
+  processSyncQueue, 
+  setSimulatedOfflineMode, 
+  getStorageDiagnostics,
+  getOfflineSyncStatus 
+} from '../services/offlineSyncService';
+import { sanitizeErrorMessage } from '../lib/errorSanitizer';
 import { useAuth } from './AuthContext';
 
 export interface ToastMessage {
@@ -33,6 +41,8 @@ export interface BirthdayMember extends Member {
 
 interface ChurchContextType {
   members: Member[];
+  allMembers: Member[];
+  activeMembers: Member[];
   deletedMembers: Member[];
   loading: boolean;
   settings: ChurchSettings;
@@ -82,6 +92,19 @@ interface ChurchContextType {
   toasts: ToastMessage[];
   showToast: (type: ToastMessage['type'], message: string) => void;
   removeToast: (id: string) => void;
+  // Offline-First Sync & Storage Hub
+  syncStatus: OfflineSyncStatus;
+  triggerManualSync: () => Promise<{ total: number; synced: number; failed: number }>;
+  toggleSimulatedOffline: (enabled: boolean) => void;
+  storageDiagnostics: {
+    membersCount: number;
+    pendingQueueCount: number;
+    cacheSizeBytes: number;
+    cacheSizeFormatted: string;
+    isSimulatedOffline: boolean;
+    isOnline: boolean;
+  };
+  refreshDiagnostics: () => void;
 }
 
 const defaultFilters: MemberFilters = {
@@ -106,10 +129,16 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [loading, setLoading] = useState<boolean>(true);
   const [filters, setFilters] = useState<MemberFilters>(defaultFilters);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [syncStatus, setSyncStatus] = useState<OfflineSyncStatus>(getOfflineSyncStatus());
+  const [diagnostics, setDiagnostics] = useState(getStorageDiagnostics());
 
   const showToast = (type: ToastMessage['type'], message: string) => {
     const id = `toast_${Date.now()}_${Math.random()}`;
-    setToasts((prev) => [...prev, { id, type, message }]);
+    // Guarantee no raw error messages, stack traces, or technical tokens reach the user
+    const safeMessage = type === 'error' 
+      ? sanitizeErrorMessage(message, 'An unexpected error occurred. Please try again.') 
+      : message;
+    setToasts((prev) => [...prev, { id, type, message: safeMessage }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
@@ -117,6 +146,58 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const removeToast = (id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
+
+  // Subscribe to offline sync updates
+  useEffect(() => {
+    let prevOnline = getOfflineSyncStatus().isOnline;
+    const unsub = subscribeToOfflineSync((status) => {
+      setSyncStatus(status);
+      setDiagnostics(getStorageDiagnostics());
+
+      // If connection state transitioned, notify administrator
+      if (prevOnline !== status.isOnline) {
+        if (!status.isOnline) {
+          showToast(
+            'warning',
+            status.isSimulatedOffline
+              ? 'Simulated Offline Mode active: changes are stored locally on your device first.'
+              : 'Device is Offline: all registrations and edits are saved locally first and will sync when internet returns.'
+          );
+        } else {
+          showToast(
+            'info',
+            'Internet connection restored: syncing pending offline changes with central database...'
+          );
+        }
+        prevOnline = status.isOnline;
+      }
+    });
+
+    return () => unsub();
+  }, []);
+
+  const triggerManualSync = async () => {
+    showToast('info', 'Connecting to central backend to synchronize offline changes...');
+    const res = await processSyncQueue();
+    if (res.failed > 0) {
+      showToast('warning', `Synchronized ${res.synced} change(s). ${res.failed} change(s) could not sync (network unreachable).`);
+    } else if (res.synced > 0) {
+      showToast('success', `Successfully synchronized all ${res.synced} offline changes with the central cloud database!`);
+    } else {
+      showToast('info', 'All records are already up-to-date with central cloud database.');
+    }
+    setDiagnostics(getStorageDiagnostics());
+    return res;
+  };
+
+  const toggleSimulatedOffline = (enabled: boolean) => {
+    setSimulatedOfflineMode(enabled);
+    setDiagnostics(getStorageDiagnostics());
+  };
+
+  const refreshDiagnostics = () => {
+    setDiagnostics(getStorageDiagnostics());
   };
 
   // Load Settings
@@ -540,7 +621,11 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return [created, ...filtered];
     });
 
-    showToast('success', `Member ${created.fullName} (${created.memberId}) successfully registered!`);
+    if (!syncStatus.isOnline) {
+      showToast('info', `Member ${created.fullName} (${created.memberId}) saved to device storage! Will sync with central database when internet reconnects.`);
+    } else {
+      showToast('success', `Member ${created.fullName} (${created.memberId}) successfully registered!`);
+    }
     return created;
   };
 
@@ -558,7 +643,11 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return [updated, ...prev];
     });
 
-    showToast('success', `Profile for ${updated.fullName} updated successfully.`);
+    if (!syncStatus.isOnline) {
+      showToast('info', `Profile for ${updated.fullName} saved locally to device! Will sync once internet reconnects.`);
+    } else {
+      showToast('success', `Profile for ${updated.fullName} updated successfully.`);
+    }
     return updated;
   };
 
@@ -657,6 +746,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     <ChurchContext.Provider
       value={{
         members: activeMembers,
+        allMembers,
+        activeMembers,
         deletedMembers,
         loading,
         settings,
@@ -684,7 +775,12 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         getNextId,
         toasts,
         showToast,
-        removeToast
+        removeToast,
+        syncStatus,
+        triggerManualSync,
+        toggleSimulatedOffline,
+        storageDiagnostics: diagnostics,
+        refreshDiagnostics
       }}
     >
       {children}

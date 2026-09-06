@@ -1,6 +1,7 @@
 import { collection, addDoc, getDocs, query, orderBy, limit, where } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { AuditLog, AuditAction } from '../types';
+import { addToSyncQueue, isEffectiveOnline } from './offlineSyncService';
 
 const AUDIT_COLLECTION = 'auditLogs';
 const LOCAL_AUDIT_KEY = 'church_audit_logs_cache';
@@ -14,7 +15,9 @@ export const logAuditEvent = async (
   targetId?: string,
   details?: Record<string, unknown> | string
 ): Promise<void> => {
-  const newLog: Omit<AuditLog, 'id'> = {
+  const logId = `audit_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const newLog: AuditLog = {
+    id: logId,
     action,
     performedBy,
     performedByName,
@@ -28,20 +31,27 @@ export const logAuditEvent = async (
     details: details || {}
   };
 
-  try {
-    await addDoc(collection(db, AUDIT_COLLECTION), newLog);
-  } catch (err) {
-    console.warn("Could not save audit log to Firestore, recording in local storage fallback:", err);
-  }
-
-  // Also maintain in local audit storage for instant responsiveness
+  // 1. Maintain in local audit storage first for instant responsiveness
   try {
     const raw = localStorage.getItem(LOCAL_AUDIT_KEY);
     const logs: AuditLog[] = raw ? JSON.parse(raw) : [];
-    logs.unshift({ id: `local_${Date.now()}`, ...newLog });
-    localStorage.setItem(LOCAL_AUDIT_KEY, JSON.stringify(logs.slice(0, 100)));
+    logs.unshift(newLog);
+    localStorage.setItem(LOCAL_AUDIT_KEY, JSON.stringify(logs.slice(0, 150)));
   } catch {
     // ignore
+  }
+
+  // 2. Queue for offline synchronization
+  const { id: _, ...logWithoutId } = newLog;
+  addToSyncQueue('LOG_AUDIT', 'auditLogs', logId, logWithoutId, `Audit: ${action} - ${description.substring(0, 40)}`);
+
+  // 3. If online, attempt direct write to Cloud Firestore
+  if (isEffectiveOnline()) {
+    try {
+      await addDoc(collection(db, AUDIT_COLLECTION), logWithoutId);
+    } catch (err) {
+      console.warn("Could not save audit log to Firestore immediately, queued for sync:", err);
+    }
   }
 };
 

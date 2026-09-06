@@ -643,7 +643,7 @@ export const IMPORTED_RESPONSES: Omit<Member, 'id' | 'createdAt' | 'updatedAt' |
     "membershipStatus": "Active",
     "baptismStatus": "Baptized",
     "maritalStatus": "Single",
-    "photoURL": "https://drive.google.com/thumbnail?id=1CaIIKrBWJ28SAWPP9silNhNPvBtaAsRN&sz=w800",
+    "photoURL": "",
     "notes": "Service Unit: Technical Unit"
   },
   {

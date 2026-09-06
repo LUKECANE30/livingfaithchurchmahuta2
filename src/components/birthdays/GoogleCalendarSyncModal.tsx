@@ -35,6 +35,7 @@ import { getAllAdmins, isTestAdmin } from '../../services/adminService';
 import { AdminUser } from '../../types';
 import { downloadBirthdaysICS } from '../../lib/icalExport';
 import { useRateLimit } from '../../hooks/useRateLimit';
+import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
 
 interface GoogleCalendarSyncModalProps {
   isOpen: boolean;
@@ -114,7 +115,7 @@ export const GoogleCalendarSyncModal: React.FC<GoogleCalendarSyncModalProps> = (
       if (profile) setUserProfile(profile);
       onToast('success', `Connected to Google Calendar${profile?.email ? ` (${profile.email})` : ''}!`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google OAuth sign-in popup was closed or blocked.';
+      const msg = sanitizeErrorMessage(err, 'Google OAuth sign-in popup was closed or blocked.');
       setAuthError(msg);
       onToast('error', msg);
     } finally {
@@ -192,7 +193,8 @@ export const GoogleCalendarSyncModal: React.FC<GoogleCalendarSyncModalProps> = (
       }
     } catch (err) {
       console.error('Calendar Sync Error:', err);
-      onToast('error', err instanceof Error ? err.message : 'Error synchronizing with Google Calendar');
+      const safeMsg = sanitizeErrorMessage(err, 'Error synchronizing with Google Calendar');
+      onToast('error', safeMsg);
     } finally {
       setIsSyncing(false);
       setSyncProgress(null);
@@ -228,7 +230,8 @@ export const GoogleCalendarSyncModal: React.FC<GoogleCalendarSyncModalProps> = (
         window.open(res.htmlLink, '_blank');
       }
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : `Failed to add reminder for ${member.fullName}`);
+      const safeErr = sanitizeErrorMessage(err, `Failed to add reminder for ${member.fullName}`);
+      onToast('error', safeErr);
     } finally {
       setSyncSingleMemberId(null);
     }

@@ -3,6 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useChurch } from '../../context/ChurchContext';
 import { LivingFaithLogo } from './LivingFaithLogo';
 import { SuperAdminProfileModal } from '../admin/SuperAdminProfileModal';
+import { OfflineSyncIndicator } from './OfflineSyncIndicator';
 import { 
   Search, 
   Cake, 
@@ -124,16 +125,8 @@ export const Header: React.FC<HeaderProps> = ({
             )}
           </button>
 
-          {/* Network Status Pill */}
-          <div 
-            className={`hidden lg:flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold uppercase tracking-wider ${
-              isOnline ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-red-50 text-red-700 border border-red-200'
-            }`}
-            title={isOnline ? 'Connected to Firebase Cloud' : 'Offline Mode (Local Storage Synced)'}
-          >
-            {isOnline ? <Wifi className="w-3.5 h-3.5 text-emerald-600" /> : <WifiOff className="w-3.5 h-3.5 text-red-600" />}
-            <span>{isOnline ? 'Online' : 'Offline'}</span>
-          </div>
+          {/* Offline-First Sync Hub Badge */}
+          <OfflineSyncIndicator />
 
           {/* User Profile Dropdown */}
           <div className="relative">
@@ -305,6 +298,10 @@ export const Header: React.FC<HeaderProps> = ({
         onNavigateToConsole={() => {
           setShowSuperAdminModal(false);
           onNavigate('administrators');
+        }}
+        onNavigateMember={(memberId) => {
+          setShowSuperAdminModal(false);
+          onNavigate('profile', memberId);
         }}
       />
     </header>

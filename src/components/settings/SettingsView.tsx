@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useChurch } from '../../context/ChurchContext';
 import { useAuth } from '../../context/AuthContext';
 import { clearAllRateLimits, RATE_LIMIT_CONFIGS } from '../../lib/rateLimiter';
+import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
 import {
   Settings,
   Building,
@@ -63,7 +64,7 @@ export const SettingsView: React.FC = () => {
       });
       showToast('success', 'Church configuration saved to Firebase!');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Save failed.';
+      const msg = sanitizeErrorMessage(err, 'Failed to save church settings.');
       showToast('error', msg);
     } finally {
       setIsSaving(false);

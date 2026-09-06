@@ -9,6 +9,7 @@ import {
   getCachedCalendarToken,
   requestCalendarAccess
 } from '../../services/calendarService';
+import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
 import {
   Cake,
   Calendar,
@@ -96,7 +97,8 @@ export const BirthdaysView: React.FC<BirthdaysViewProps> = ({ onNavigate }) => {
         window.open(res.htmlLink, '_blank');
       }
     } catch (err) {
-      showToast('error', err instanceof Error ? err.message : `Failed to add reminder for ${member.fullName}`);
+      const safe = sanitizeErrorMessage(err, `Failed to add reminder for ${member.fullName}`);
+      showToast('error', safe);
     } finally {
       setSyncingMemberId(null);
     }
