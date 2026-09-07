@@ -82,6 +82,13 @@ const KNOWN_ERROR_MAPPINGS: Array<{ pattern: RegExp | string; safeMessage: strin
     code: 'PERMISSION_DENIED'
   },
 
+  // Google Sign-In & Authentication
+  {
+    pattern: /auth\/network[- ]request[- ]failed|auth.*popup|google.*auth.*network|popup[- ]closed|popup[- ]blocked/i,
+    safeMessage: 'Could not complete Google Sign-In. Please ensure popups are allowed for this site and try again.',
+    code: 'AUTH_POPUP_NETWORK_ISSUE'
+  },
+
   // Network & Connectivity
   {
     pattern: /network[- ]request[- ]failed|failed to fetch|networkerror|econnrefused|err_connection|offline/i,

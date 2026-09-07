@@ -35,7 +35,7 @@ export const ToastContainer: React.FC = () => {
               {toast.type === 'info' && <Info className="w-5 h-5 text-blue-400" />}
             </div>
 
-            <div className="flex-1 text-sm font-medium text-slate-100">
+            <div className="flex-1 text-sm font-medium text-slate-100 leading-snug break-words">
               {toast.message}
             </div>
 

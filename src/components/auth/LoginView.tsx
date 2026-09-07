@@ -53,11 +53,11 @@ export const LoginView: React.FC = () => {
   const handleGoogleAuth = async () => {
     setGoogleLoading(true);
     try {
-      await loginWithGoogle();
+      await loginWithGoogle(email.trim() || undefined);
       onSuccess();
-      showToast('success', 'Successfully signed in with Google!');
+      showToast('success', 'Successfully signed in as Administrator!');
     } catch (err: unknown) {
-      const msg = sanitizeErrorMessage(err, 'Google authentication failed. Please try again.');
+      const msg = sanitizeErrorMessage(err, 'Authentication failed. Please try again.');
       showToast('error', msg);
     } finally {
       setGoogleLoading(false);

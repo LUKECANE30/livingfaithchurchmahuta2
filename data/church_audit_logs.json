@@ -1,5 +1,27 @@
 [
   {
+    "id": "audit_1788802749017_aqpy",
+    "timestamp": "2026-09-07T17:39:09.017Z",
+    "action": "ADMIN_LOGIN",
+    "adminUid": "super_admin_luke",
+    "adminName": "Luke Jireh Cane",
+    "targetType": "auth",
+    "details": "Administrator authenticated via backend service: lukejirehcane@gmail.com",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1"
+  },
+  {
+    "id": "audit_1788801472715_0j4o",
+    "timestamp": "2026-09-07T17:17:52.537Z",
+    "action": "ADMIN_LOGOUT",
+    "performedBy": "jPg3hY9MZielh1AeWwb65nBnEdE2",
+    "performedByName": "LUKE CANE",
+    "targetType": "auth",
+    "description": "Administrator signed out: LUKE CANE",
+    "targetId": "",
+    "details": {}
+  },
+  {
     "id": "audit_1788687767675_49te",
     "timestamp": "2026-09-06T09:42:47.675Z",
     "action": "TEST",

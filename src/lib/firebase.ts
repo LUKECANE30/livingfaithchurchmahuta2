@@ -124,7 +124,7 @@ export const formatFirebaseError = (error: unknown): string => {
     case 'auth/weak-password':
       return "Password should be at least 6 characters long.";
     case 'auth/network-request-failed':
-      return "Network connection issue. Please check your internet connection and retry.";
+      return "Could not connect to Google Authentication servers. Please allow popups for this site or retry.";
     case 'permission-denied':
       return "You do not have administrative permission to perform this action.";
     case 'unavailable':

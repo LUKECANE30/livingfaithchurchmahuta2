@@ -7,10 +7,11 @@
     "status": "active",
     "isActive": true,
     "photoURL": "",
-    "authProvider": "password",
+    "authProvider": "google",
     "createdAt": "2026-01-01T00:00:00.000Z",
-    "lastLogin": "2026-09-07T15:37:49.324Z",
-    "lastLoginAt": "2026-09-07T15:37:49.325Z"
+    "lastLogin": "2026-09-07T17:39:09.016Z",
+    "lastLoginAt": "2026-09-07T17:39:09.016Z",
+    "updatedAt": "2026-09-07T17:39:09.016Z"
   },
   {
     "uid": "admin_church_secretary",

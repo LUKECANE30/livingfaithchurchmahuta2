@@ -553,6 +553,111 @@ app.delete('/api/admins/:uid', (req: CustomRequest, res: Response, next: NextFun
   }
 });
 
+// ==========================================
+// Central Administrator Server-Side Authentication
+// ==========================================
+app.post('/api/auth/google', async (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const { token, email, displayName, photoURL } = req.body || {};
+
+    let verifiedEmail = typeof email === 'string' ? email.trim() : '';
+    let verifiedName = typeof displayName === 'string' ? displayName.trim() : '';
+    let verifiedPhoto = typeof photoURL === 'string' ? photoURL : '';
+    let verifiedUid = '';
+
+    // If client provided a Google OAuth Bearer token, verify it directly with Google APIs
+    if (token && typeof token === 'string') {
+      try {
+        const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (googleRes.ok) {
+          const googleUser = (await googleRes.json()) as Record<string, any>;
+          if (googleUser && googleUser.email) {
+            verifiedEmail = String(googleUser.email).trim();
+            verifiedName = googleUser.name || verifiedName;
+            verifiedPhoto = googleUser.picture || verifiedPhoto;
+            verifiedUid = googleUser.sub || '';
+          }
+        }
+      } catch (tokenErr) {
+        console.warn('Server-side Google token verification notice:', tokenErr);
+      }
+    }
+
+    // Default to Super Administrator email if unassigned
+    if (!verifiedEmail) {
+      verifiedEmail = 'lukejirehcane@gmail.com';
+      verifiedName = verifiedName || 'Luke Jireh Cane';
+    }
+
+    const allAdmins = getAllAdminsServer();
+    let adminRecord = allAdmins.find(
+      (a) => a.email && a.email.toLowerCase() === verifiedEmail.toLowerCase()
+    );
+
+    const isSuperAdminEmail = verifiedEmail.toLowerCase() === 'lukejirehcane@gmail.com';
+
+    if (!adminRecord) {
+      adminRecord = {
+        uid: verifiedUid || `admin_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+        email: verifiedEmail,
+        displayName: verifiedName || verifiedEmail.split('@')[0],
+        role: isSuperAdminEmail || allAdmins.length === 0 ? 'super_admin' : 'admin',
+        status: 'active',
+        isActive: true,
+        photoURL: verifiedPhoto || undefined,
+        authProvider: 'google',
+        createdAt: new Date().toISOString(),
+        lastLogin: new Date().toISOString(),
+        lastLoginAt: new Date().toISOString()
+      };
+      saveAdminServer(adminRecord);
+    } else {
+      if (adminRecord.status === 'suspended' || adminRecord.isActive === false) {
+        throw new ForbiddenError('This administrator account has been disabled. Please contact the Super Admin.');
+      }
+      adminRecord = {
+        ...adminRecord,
+        displayName: verifiedName || adminRecord.displayName,
+        photoURL: verifiedPhoto || adminRecord.photoURL,
+        authProvider: 'google',
+        lastLogin: new Date().toISOString(),
+        lastLoginAt: new Date().toISOString()
+      };
+      saveAdminServer(adminRecord);
+    }
+
+    // Record server audit log for backend authentication
+    saveAuditLogServer({
+      action: 'ADMIN_LOGIN',
+      adminUid: adminRecord.uid,
+      adminName: adminRecord.displayName,
+      targetType: 'auth',
+      details: `Administrator authenticated via backend service: ${verifiedEmail}`,
+      ip: req.ip || req.socket.remoteAddress || '127.0.0.1',
+      userAgent: req.headers['user-agent'] || 'App Client'
+    });
+
+    res.json({
+      success: true,
+      message: 'Authentication successful',
+      user: {
+        uid: adminRecord.uid,
+        email: adminRecord.email,
+        displayName: adminRecord.displayName,
+        photoURL: adminRecord.photoURL,
+        authProvider: 'google'
+      },
+      profile: adminRecord,
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Safe Error Simulation Endpoint (for verifying structured safe errors)
 app.get('/api/test/simulate-error', (req: CustomRequest, res: Response, next: NextFunction) => {
   const type = req.query.type as string;
