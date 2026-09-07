@@ -108,8 +108,32 @@ export const getAllAdmins = async (): Promise<AdminUser[]> => {
     // ignore
   }
 
+  // 1. Fetch from Central Server API (persists across all devices and browsers)
   try {
-    const snap = await getDocs(collection(db, ADMINS_COLLECTION));
+    const res = await fetch('/api/admins');
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && Array.isArray(data.admins) && data.admins.length > 0) {
+        const serverAdmins: AdminUser[] = data.admins.filter((a: AdminUser) => !isTestAdmin(a));
+        serverAdmins.sort((a, b) => {
+          if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
+          if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
+          return (a.displayName || '').localeCompare(b.displayName || '');
+        });
+        localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(serverAdmins));
+        return serverAdmins;
+      }
+    }
+  } catch (err) {
+    console.warn("Central server admins fetch note:", err);
+  }
+
+  // 2. Also check Firestore if available
+  try {
+    const snap = await Promise.race([
+      getDocs(collection(db, ADMINS_COLLECTION)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500))
+    ]);
 
     if (snap) {
       const admins: AdminUser[] = [];
@@ -131,15 +155,17 @@ export const getAllAdmins = async (): Promise<AdminUser[]> => {
         });
       }
 
-      // Sort: Super Admins first, then alphabetically by display name
-      admins.sort((a, b) => {
-        if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
-        if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
-        return (a.displayName || '').localeCompare(b.displayName || '');
-      });
+      if (admins.length > 0) {
+        // Sort: Super Admins first, then alphabetically by display name
+        admins.sort((a, b) => {
+          if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
+          if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
+          return (a.displayName || '').localeCompare(b.displayName || '');
+        });
 
-      localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
-      return admins;
+        localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
+        return admins;
+      }
     }
   } catch (error) {
     console.warn("Could not fetch all admins from Firestore, using local cache:", error);
@@ -155,9 +181,29 @@ export const getAllAdmins = async (): Promise<AdminUser[]> => {
 export const subscribeToAdmins = (
   callback: (admins: AdminUser[]) => void
 ): (() => void) => {
+  // Initial callback from cache/server
+  getAllAdmins().then((list) => {
+    if (list && list.length > 0) callback(list);
+  }).catch(() => {});
+
+  // Real-time Central Server SSE stream listener
+  let sse: EventSource | null = null;
+  try {
+    if (typeof window !== 'undefined' && 'EventSource' in window) {
+      sse = new EventSource('/api/members/events');
+      sse.addEventListener('admins_updated', () => {
+        getAllAdmins().then((list) => {
+          if (list && list.length > 0) callback(list);
+        }).catch(() => {});
+      });
+    }
+  } catch {}
+
+  // Firestore onSnapshot listener
+  let firestoreUnsub: (() => void) | null = null;
   try {
     const colRef = collection(db, ADMINS_COLLECTION);
-    return onSnapshot(
+    firestoreUnsub = onSnapshot(
       colRef,
       (snap) => {
         const admins: AdminUser[] = [];
@@ -167,30 +213,30 @@ export const subscribeToAdmins = (
             admins.push({ ...data, uid: data.uid || d.id });
           }
         });
-        admins.sort((a, b) => {
-          if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
-          if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
-          return (a.displayName || '').localeCompare(b.displayName || '');
-        });
-        try {
-          localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
-        } catch {}
-        callback(admins);
+        if (admins.length > 0) {
+          admins.sort((a, b) => {
+            if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
+            if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
+            return (a.displayName || '').localeCompare(b.displayName || '');
+          });
+          try {
+            localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
+          } catch {}
+          callback(admins);
+        }
       },
       (err) => {
-        console.warn("Real-time admin listener error, reading cached:", err);
-        const raw = localStorage.getItem(LOCAL_ADMINS_KEY);
-        if (raw) {
-          try {
-            callback(JSON.parse(raw));
-          } catch {}
-        }
+        console.warn("Real-time admin listener note, using central list:", err);
       }
     );
   } catch (e) {
     console.warn("Could not set up realtime admin subscription:", e);
-    return () => {};
   }
+
+  return () => {
+    if (sse) sse.close();
+    if (firestoreUnsub) firestoreUnsub();
+  };
 };
 
 export const listAllAdmins = getAllAdmins;
@@ -267,15 +313,28 @@ export const saveAdminUser = async (admin: AdminUser): Promise<void> => {
     return;
   }
 
+  // 1. Sync to Central Server API (persists across all devices & sessions)
+  try {
+    await fetch('/api/admins', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(admin)
+    });
+  } catch (err) {
+    console.warn("Central server admin write note:", err);
+  }
+
+  // 2. Also try Firestore
   try {
     await setDoc(doc(db, ADMINS_COLLECTION, admin.uid), admin, { merge: true });
   } catch (error) {
     console.warn("Could not save admin user to Firestore:", error);
   }
 
-  // Update local cache
+  // 3. Update local cache
   try {
-    const admins = await getAllAdmins();
+    const raw = localStorage.getItem(LOCAL_ADMINS_KEY);
+    const admins: AdminUser[] = raw ? JSON.parse(raw) : [];
     const index = admins.findIndex((a) => a.uid === admin.uid);
     if (index >= 0) {
       admins[index] = admin;

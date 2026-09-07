@@ -13,7 +13,8 @@ export default defineConfig(() => {
     },
     server: {
       hmr: false,
+      ws: false,
       watch: null,
-    },
+    } as const,
   };
 });

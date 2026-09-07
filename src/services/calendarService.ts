@@ -21,18 +21,25 @@ const fetchWithRateLimitRetry = async (
   let attempt = 0;
   while (attempt < maxRetries) {
     attempt++;
-    const response = await fetch(url, options);
+    try {
+      const response = await fetch(url, options);
 
-    if (response.status === 429 || response.status === 503) {
-      if (attempt < maxRetries) {
-        const retryAfter = response.headers.get('Retry-After');
-        const delayMs = retryAfter ? parseInt(retryAfter, 10) * 1000 : Math.pow(2, attempt) * 1000;
-        console.warn(`[Google Calendar Rate Limit] Status ${response.status}. Retrying in ${delayMs}ms (Attempt ${attempt}/${maxRetries})...`);
-        await sleep(delayMs);
-        continue;
+      if (response.status === 429 || response.status === 503) {
+        if (attempt < maxRetries) {
+          const retryAfter = response.headers.get('Retry-After');
+          const delayMs = retryAfter ? parseInt(retryAfter, 10) * 1000 : Math.pow(2, attempt) * 1000;
+          console.warn(`[Google Calendar Rate Limit] Status ${response.status}. Retrying in ${delayMs}ms (Attempt ${attempt}/${maxRetries})...`);
+          await sleep(delayMs);
+          continue;
+        }
       }
+      return response;
+    } catch (err) {
+      if (attempt >= maxRetries) {
+        throw err;
+      }
+      await sleep(1000 * attempt);
     }
-    return response;
   }
   return fetch(url, options);
 };

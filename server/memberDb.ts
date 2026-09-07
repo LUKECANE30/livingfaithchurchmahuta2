@@ -233,6 +233,123 @@ export const syncMembersBatch = (
 // Central Server Storage for Church Settings & Audit Logs
 const SETTINGS_FILE = path.join(DATA_DIR, 'church_settings.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'church_audit_logs.json');
+const ADMINS_FILE = path.join(DATA_DIR, 'church_admins.json');
+
+export const getAllAdminsServer = (): Record<string, any>[] => {
+  try {
+    if (fs.existsSync(ADMINS_FILE)) {
+      const raw = fs.readFileSync(ADMINS_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.warn("Could not read server admins file:", err);
+  }
+
+  // Default seed administrator
+  const defaultAdmins = [
+    {
+      uid: "super_admin_luke",
+      email: "lukejirehcane@gmail.com",
+      displayName: "Luke Jireh Cane",
+      role: "super_admin",
+      status: "active",
+      isActive: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastLogin: new Date().toISOString(),
+      lastLoginAt: new Date().toISOString()
+    }
+  ];
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(ADMINS_FILE, JSON.stringify(defaultAdmins, null, 2), 'utf-8');
+  } catch {}
+  return defaultAdmins;
+};
+
+export const saveAdminServer = (admin: Record<string, any>): Record<string, any> => {
+  try {
+    const list = getAllAdminsServer();
+    const idx = list.findIndex(
+      (a) => (a.uid && admin.uid && a.uid === admin.uid) ||
+             (a.email && admin.email && a.email.toLowerCase() === admin.email.toLowerCase())
+    );
+
+    const merged = {
+      ...(idx >= 0 ? list[idx] : {}),
+      ...admin,
+      updatedAt: new Date().toISOString()
+    };
+
+    if (idx >= 0) {
+      list[idx] = merged;
+    } else {
+      list.push(merged);
+    }
+
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(ADMINS_FILE, JSON.stringify(list, null, 2), 'utf-8');
+    return merged;
+  } catch (err) {
+    console.warn("Could not save admin on server:", err);
+    return admin;
+  }
+};
+
+export const syncAdminsBatchServer = (incomingAdmins: any[]): Record<string, any>[] => {
+  try {
+    const current = getAllAdminsServer();
+    const map = new Map<string, any>();
+
+    for (const a of current) {
+      const key = (a.uid || a.email || '').toLowerCase();
+      if (key) map.set(key, a);
+    }
+
+    for (const inc of incomingAdmins) {
+      if (!inc) continue;
+      const key = (inc.uid || inc.email || '').toLowerCase();
+      if (!key) continue;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, inc);
+      } else {
+        map.set(key, { ...existing, ...inc });
+      }
+    }
+
+    const merged = Array.from(map.values());
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(ADMINS_FILE, JSON.stringify(merged, null, 2), 'utf-8');
+    return merged;
+  } catch (err) {
+    console.warn("Could not batch sync admins on server:", err);
+    return getAllAdminsServer();
+  }
+};
+
+export const deleteAdminServer = (uid: string): boolean => {
+  try {
+    const list = getAllAdminsServer();
+    const filtered = list.filter((a) => a.uid !== uid && a.email?.toLowerCase() !== 'lukejirehcane@gmail.com');
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(ADMINS_FILE, JSON.stringify(filtered, null, 2), 'utf-8');
+    return true;
+  } catch (err) {
+    console.warn("Could not delete admin on server:", err);
+    return false;
+  }
+};
 
 export const getChurchSettingsServer = (): Record<string, any> => {
   try {

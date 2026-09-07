@@ -13,6 +13,7 @@ import {
 } from '../../services/adminService';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
+import { isMemberRegisteredByAdmin } from '../../services/memberService';
 import {
   Shield,
   ShieldCheck,
@@ -604,19 +605,7 @@ export const AdministratorAccessSection: React.FC<AdministratorAccessSectionProp
                       {/* Registrations */}
                       <td className="py-3 px-4">
                         <span className="inline-flex items-center gap-1 font-bold text-xs text-slate-700 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
-                          {
-                            members.filter((m) => {
-                              const creator = (m.createdBy || '').toLowerCase();
-                              const admName = (adm.displayName || '').toLowerCase();
-                              const admEmail = (adm.email || '').toLowerCase();
-                              const admUid = (adm.uid || '').toLowerCase();
-                              return (
-                                (admName && creator.includes(admName)) ||
-                                (admEmail && creator.includes(admEmail)) ||
-                                (admUid && creator.includes(admUid))
-                              );
-                            }).length
-                          } records
+                          {members.filter((m) => isMemberRegisteredByAdmin(m, adm)).length} records
                         </span>
                       </td>
 

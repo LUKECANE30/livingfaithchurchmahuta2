@@ -223,15 +223,18 @@ export const clearCompletedSyncQueue = (): void => {
 };
 
 // Fast fetch with abort signal to prevent network calls from hanging indefinitely
-const fetchWithTimeout = async (url: string, options: RequestInit, timeoutMs = 2500): Promise<Response> => {
+const fetchWithTimeout = async (url: string, options: RequestInit, timeoutMs = 8000): Promise<Response> => {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...options, signal: controller.signal });
     clearTimeout(id);
     return res;
-  } catch (err) {
+  } catch (err: any) {
     clearTimeout(id);
+    if (err?.name === 'AbortError') {
+      throw new Error('Network request timed out');
+    }
     throw err;
   }
 };

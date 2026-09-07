@@ -1,0 +1,54 @@
+[
+  {
+    "uid": "super_admin_luke",
+    "email": "lukejirehcane@gmail.com",
+    "displayName": "Luke Jireh Cane",
+    "role": "super_admin",
+    "status": "active",
+    "isActive": true,
+    "photoURL": "",
+    "authProvider": "password",
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "lastLogin": "2026-09-07T15:37:49.324Z",
+    "lastLoginAt": "2026-09-07T15:37:49.325Z"
+  },
+  {
+    "uid": "admin_church_secretary",
+    "email": "admin@livingfaithchurch.org",
+    "displayName": "Church Administrator",
+    "role": "admin",
+    "status": "active",
+    "isActive": true,
+    "photoURL": "",
+    "authProvider": "password",
+    "createdAt": "2026-01-15T00:00:00.000Z",
+    "lastLogin": "2026-09-07T15:37:49.325Z",
+    "lastLoginAt": "2026-09-07T15:37:49.325Z"
+  },
+  {
+    "uid": "admin_deaconess_ruth",
+    "email": "ruth@livingfaithchurch.org",
+    "displayName": "Deaconess Ruth",
+    "role": "admin",
+    "status": "active",
+    "isActive": true,
+    "photoURL": "",
+    "authProvider": "password",
+    "createdAt": "2026-02-01T00:00:00.000Z",
+    "lastLogin": "2026-09-07T15:37:49.325Z",
+    "lastLoginAt": "2026-09-07T15:37:49.325Z"
+  },
+  {
+    "uid": "admin_sunday_school",
+    "email": "childrenchurch@livingfaithchurch.org",
+    "displayName": "Sunday School Admin",
+    "role": "admin",
+    "status": "active",
+    "isActive": true,
+    "photoURL": "",
+    "authProvider": "password",
+    "createdAt": "2026-02-10T00:00:00.000Z",
+    "lastLogin": "2026-09-07T15:37:49.325Z",
+    "lastLoginAt": "2026-09-07T15:37:49.325Z"
+  }
+]

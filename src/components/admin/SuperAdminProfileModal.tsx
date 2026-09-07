@@ -1,8 +1,9 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useChurch } from '../../context/ChurchContext';
 import { AdministratorAccessSection } from './AdministratorAccessSection';
 import { Member } from '../../types';
+import { isMemberRegisteredByAdmin } from '../../services/memberService';
 import {
   ShieldCheck,
   Crown,
@@ -44,33 +45,39 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
   const activeMembers = members;
 
   const [activeTab, setActiveTab] = useState<'members' | 'admins' | 'details'>('members');
-  const [memberFilter, setMemberFilter] = useState<'all' | 'mine'>('all');
+  const [memberFilter, setMemberFilter] = useState<'all' | 'mine' | 'others'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+
+  // Reconcile with central server when modal opens
+  useEffect(() => {
+    if (isOpen && checkAndUpdateDatabase) {
+      checkAndUpdateDatabase();
+    }
+  }, [isOpen, checkAndUpdateDatabase]);
 
   // Calculate registrations by this administrator vs other administrators
   const currentAdminIdentifier = adminProfile?.displayName || adminProfile?.email || adminProfile?.uid || '';
   const currentAdminUid = adminProfile?.uid || user?.uid || '';
 
   const registeredByThisAdmin = useMemo(() => {
-    return activeMembers.filter((m) => {
-      const creator = (m.createdBy || '').toLowerCase();
-      const name = (adminProfile?.displayName || '').toLowerCase();
-      const email = (adminProfile?.email || '').toLowerCase();
-      const uid = (currentAdminUid || '').toLowerCase();
-      return (
-        (name && creator.includes(name)) ||
-        (email && creator.includes(email)) ||
-        (uid && creator.includes(uid))
-      );
-    });
-  }, [activeMembers, adminProfile, currentAdminUid]);
+    const adminObj = adminProfile || {
+      uid: currentAdminUid,
+      displayName: user?.displayName || user?.email?.split('@')[0] || 'Administrator',
+      email: user?.email || '',
+      role: isSuperAdmin ? ('super_admin' as const) : ('admin' as const)
+    };
+    return activeMembers.filter((m) => isMemberRegisteredByAdmin(m, adminObj));
+  }, [activeMembers, adminProfile, currentAdminUid, user, isSuperAdmin]);
 
   const registeredByOthers = useMemo(() => {
-    return activeMembers.filter((m) => !registeredByThisAdmin.some((myM) => myM.id === m.id));
+    return activeMembers.filter((m) => !registeredByThisAdmin.some((myM) => (myM.memberId || myM.id) === (m.memberId || m.id)));
   }, [activeMembers, registeredByThisAdmin]);
 
   const displayedMembers = useMemo(() => {
-    const list = memberFilter === 'mine' ? registeredByThisAdmin : activeMembers;
+    let list = activeMembers;
+    if (memberFilter === 'mine') list = registeredByThisAdmin;
+    if (memberFilter === 'others') list = registeredByOthers;
+
     if (!searchQuery.trim()) return list;
     const q = searchQuery.toLowerCase().trim();
     return list.filter(
@@ -81,7 +88,7 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
         m.unit.toLowerCase().includes(q) ||
         (m.createdBy && m.createdBy.toLowerCase().includes(q))
     );
-  }, [memberFilter, registeredByThisAdmin, activeMembers, searchQuery]);
+  }, [memberFilter, registeredByThisAdmin, registeredByOthers, activeMembers, searchQuery]);
 
   if (!isOpen) return null;
 
@@ -252,7 +259,15 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
             <div className="space-y-5 animate-fade-in">
               {/* Metric Highlights */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setMemberFilter('all')}
+                  className={`text-left p-4 rounded-2xl border transition-all ${
+                    memberFilter === 'all'
+                      ? 'bg-red-50/60 border-red-300 ring-2 ring-red-500/20 shadow-xs'
+                      : 'bg-slate-50 border-slate-200 hover:bg-slate-100/80'
+                  }`}
+                >
                   <div className="flex items-center justify-between text-slate-500 text-xs font-semibold">
                     <span>Church Total (All Admins)</span>
                     <Users className="w-4 h-4 text-red-600" />
@@ -263,9 +278,17 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
                   <p className="text-[11px] text-slate-500 mt-0.5">
                     Live records shared across all admin profiles
                   </p>
-                </div>
+                </button>
 
-                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setMemberFilter('mine')}
+                  className={`text-left p-4 rounded-2xl border transition-all ${
+                    memberFilter === 'mine'
+                      ? 'bg-blue-50/60 border-blue-300 ring-2 ring-blue-500/20 shadow-xs'
+                      : 'bg-slate-50 border-slate-200 hover:bg-slate-100/80'
+                  }`}
+                >
                   <div className="flex items-center justify-between text-slate-500 text-xs font-semibold">
                     <span>Registered by You</span>
                     <UserCheck className="w-4 h-4 text-blue-600" />
@@ -276,9 +299,17 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
                   <p className="text-[11px] text-slate-500 mt-0.5">
                     Members you directly authored or created
                   </p>
-                </div>
+                </button>
 
-                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setMemberFilter('others')}
+                  className={`text-left p-4 rounded-2xl border transition-all ${
+                    memberFilter === 'others'
+                      ? 'bg-emerald-50/60 border-emerald-300 ring-2 ring-emerald-500/20 shadow-xs'
+                      : 'bg-slate-50 border-slate-200 hover:bg-slate-100/80'
+                  }`}
+                >
                   <div className="flex items-center justify-between text-slate-500 text-xs font-semibold">
                     <span>Registered by Other Admins</span>
                     <ShieldCheck className="w-4 h-4 text-emerald-600" />
@@ -289,12 +320,12 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
                   <p className="text-[11px] text-slate-500 mt-0.5">
                     Automatically synced to your profile view
                   </p>
-                </div>
+                </button>
               </div>
 
               {/* Filtering and Search Controls */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3 rounded-2xl border border-slate-200 shadow-2xs">
-                <div className="flex items-center gap-1.5 p-1 bg-slate-100 rounded-xl">
+                <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-xl">
                   <button
                     type="button"
                     onClick={() => setMemberFilter('all')}
@@ -304,7 +335,7 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    All Registrations ({activeMembers.length})
+                    All ({activeMembers.length})
                   </button>
                   <button
                     type="button"
@@ -315,7 +346,18 @@ export const SuperAdminProfileModal: React.FC<SuperAdminProfileModalProps> = ({
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    Registered by Me ({registeredByThisAdmin.length})
+                    By You ({registeredByThisAdmin.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMemberFilter('others')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                      memberFilter === 'others'
+                        ? 'bg-white text-emerald-700 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    By Other Admins ({registeredByOthers.length})
                   </button>
                 </div>
 

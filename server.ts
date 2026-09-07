@@ -10,7 +10,11 @@ import {
   getChurchSettingsServer,
   saveChurchSettingsServer,
   saveAuditLogServer,
-  getAuditLogsServer
+  getAuditLogsServer,
+  getAllAdminsServer,
+  saveAdminServer,
+  syncAdminsBatchServer,
+  deleteAdminServer
 } from './server/memberDb';
 
 const app = express();
@@ -103,6 +107,17 @@ app.use((req: CustomRequest, res: Response, next: NextFunction) => {
   req.startTime = Date.now();
   res.setHeader('X-Request-Id', requestId);
   res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  // Universal CORS Headers for preview iframe and cross-origin synchronization
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Request-Id');
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
   next();
 });
 
@@ -489,6 +504,55 @@ app.post('/api/audit-logs', (req: CustomRequest, res: Response) => {
   res.status(201).json({ success: true, log: saved, requestId: req.requestId });
 });
 
+// Central Multi-Admin Directory API (persists across all devices and profiles)
+app.get('/api/admins', (req: CustomRequest, res: Response) => {
+  const admins = getAllAdminsServer();
+  res.json({ success: true, count: admins.length, admins, requestId: req.requestId });
+});
+
+app.post('/api/admins', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const adminData = req.body;
+    if (!adminData || (!adminData.email && !adminData.uid)) {
+      throw new BadRequestError('Admin profile must include email or uid.');
+    }
+    const saved = saveAdminServer(adminData);
+    // Broadcast live event to all connected admin sessions
+    broadcastMemberEvent('admins_updated', {
+      action: 'ADMIN_SAVED',
+      admin: saved,
+      timestamp: new Date().toISOString()
+    });
+    res.status(201).json({ success: true, admin: saved, requestId: req.requestId });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/admins/sync', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const { admins: incoming } = req.body || {};
+    const merged = syncAdminsBatchServer(Array.isArray(incoming) ? incoming : []);
+    res.json({ success: true, count: merged.length, admins: merged, requestId: req.requestId });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/admins/:uid', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const success = deleteAdminServer(req.params.uid);
+    broadcastMemberEvent('admins_updated', {
+      action: 'ADMIN_DELETED',
+      uid: req.params.uid,
+      timestamp: new Date().toISOString()
+    });
+    res.json({ success, requestId: req.requestId });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Safe Error Simulation Endpoint (for verifying structured safe errors)
 app.get('/api/test/simulate-error', (req: CustomRequest, res: Response, next: NextFunction) => {
   const type = req.query.type as string;
@@ -612,7 +676,7 @@ app.use('/api', (err: unknown, req: CustomRequest, res: Response, next: NextFunc
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

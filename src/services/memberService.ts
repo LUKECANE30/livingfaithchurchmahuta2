@@ -291,29 +291,31 @@ export const subscribeToMembers = (
             membersList.push(sanitizeMember({ ...data, id: docSnap.id, memberId: data.memberId || docSnap.id }));
           });
 
-          // Check if any seed responses from the CSV are missing in Firestore
-          const existingIds = new Set(membersList.map((m) => m.memberId.toUpperCase()));
-          const missing = SEED_MEMBERS.filter((s) => !existingIds.has(s.memberId.toUpperCase()));
-
-          if (missing.length > 0) {
-            const fullList = overlayPendingOfflineChanges([...membersList, ...missing.map(sanitizeMember)]);
-            setCachedMembers(fullList);
-            callback(fullList);
-
-            // Sync missing members to Firestore in background
-            if (isEffectiveOnline()) {
-              missing.forEach((m) => {
-                const docRef = doc(db, MEMBERS_COLLECTION, m.id);
-                setDoc(docRef, sanitizeMember(m), { merge: true }).catch(() => {});
-              });
-            }
-          } else {
-            const finalWithPending = overlayPendingOfflineChanges(membersList);
-            setCachedMembers(finalWithPending);
-            callback(finalWithPending);
+          // Always merge with existing cached / central server members so new members from other admins are never lost
+          const currentCached = getCachedMembers();
+          const map = new Map<string, Member>();
+          for (const m of currentCached) {
+            map.set((m.memberId || m.id).toUpperCase(), m);
           }
+          for (const m of membersList) {
+            const key = (m.memberId || m.id).toUpperCase();
+            if (!map.has(key)) {
+              map.set(key, m);
+            } else {
+              const existing = map.get(key)!;
+              const snapTime = new Date(m.updatedAt || m.createdAt || 0).getTime();
+              const existTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+              if (snapTime > existTime) {
+                map.set(key, { ...existing, ...m });
+              }
+            }
+          }
+          const merged = Array.from(map.values());
+          const finalWithPending = overlayPendingOfflineChanges(merged);
+          setCachedMembers(finalWithPending);
+          callback(finalWithPending);
         } else {
-          // If Firestore is empty, query central server or seed
+          // If Firestore is empty, query central server
           fetchAllMembersFromDatabase().then((res) => {
             callback(res.members);
           });
@@ -419,33 +421,35 @@ export const fetchAllMembersFromDatabase = async (
     console.warn("Central server database query note:", err);
   }
 
-  // 2. Also check Cloud Firestore if online & available
-  try {
-    const membersRef = collection(db, MEMBERS_COLLECTION);
-    const snap = await Promise.race([
-      getDocs(membersRef),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000))
-    ]);
+  // 2. Also check Cloud Firestore if online & available and central server returned no records
+  if (combinedMembers.length === 0) {
+    try {
+      const membersRef = collection(db, MEMBERS_COLLECTION);
+      const snap = await Promise.race([
+        getDocs(membersRef),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
 
-    if (snap && !snap.empty) {
-      const dbMembers: Member[] = [];
-      snap.forEach((docSnap) => {
-        const data = docSnap.data() as Partial<Member>;
-        dbMembers.push(sanitizeMember({ ...data, id: docSnap.id, memberId: data.memberId || docSnap.id }));
-      });
+      if (snap && !snap.empty) {
+        const dbMembers: Member[] = [];
+        snap.forEach((docSnap) => {
+          const data = docSnap.data() as Partial<Member>;
+          dbMembers.push(sanitizeMember({ ...data, id: docSnap.id, memberId: data.memberId || docSnap.id }));
+        });
 
-      const existingIds = new Set(combinedMembers.map((m) => (m.memberId || m.id || '').toUpperCase()));
-      for (const m of dbMembers) {
-        if (!existingIds.has((m.memberId || m.id || '').toUpperCase())) {
-          combinedMembers.push(m);
-          existingIds.add((m.memberId || m.id || '').toUpperCase());
-          newOrUpdatedCount++;
+        const existingIds = new Set(combinedMembers.map((m) => (m.memberId || m.id || '').toUpperCase()));
+        for (const m of dbMembers) {
+          if (!existingIds.has((m.memberId || m.id || '').toUpperCase())) {
+            combinedMembers.push(m);
+            existingIds.add((m.memberId || m.id || '').toUpperCase());
+            newOrUpdatedCount++;
+          }
         }
+        source = 'firestore';
       }
-      source = 'firestore';
+    } catch {
+      // Cloud Firestore notice handled gracefully
     }
-  } catch (error) {
-    // Cloud Firestore notice handled gracefully
   }
 
   // 3. If combined members found, merge with local pending changes and update cache
@@ -1117,5 +1121,62 @@ export const assignMemberWSF = async (
     adminName
   );
 };
+
+/**
+ * Robust helper to verify if a member was registered by a specific administrator,
+ * matching displayName, email, UID, or role-based alias.
+ */
+export const isMemberRegisteredByAdmin = (
+  member: Member,
+  admin: { displayName?: string; email?: string; uid?: string; role?: string } | null | undefined
+): boolean => {
+  if (!admin || !member) return false;
+  const creator = (member.createdBy || '').toLowerCase().trim();
+  if (!creator) return false;
+
+  const admName = (admin.displayName || '').toLowerCase().trim();
+  const admEmail = (admin.email || '').toLowerCase().trim();
+  const admUid = (admin.uid || '').toLowerCase().trim();
+
+  if (admName && (creator === admName || creator.includes(admName) || admName.includes(creator))) return true;
+  if (admEmail && (creator === admEmail || creator.includes(admEmail) || admEmail.includes(creator))) return true;
+  if (admUid && creator.includes(admUid)) return true;
+
+  // Luke Jireh Cane / Super Admin aliases
+  if (admEmail === 'lukejirehcane@gmail.com' || admin.role === 'super_admin') {
+    if (
+      creator.includes('luke') ||
+      creator.includes('pastor luke') ||
+      creator.includes('super admin') ||
+      creator.includes('cane')
+    ) {
+      return true;
+    }
+  }
+
+  // General Church Administrator
+  if (admName.includes('church administrator') || admEmail.includes('admin@')) {
+    if (creator === 'administrator' || creator === 'church admin' || creator.includes('church administrator')) {
+      return true;
+    }
+  }
+
+  // Deaconess Ruth
+  if (admName.includes('ruth') || admEmail.includes('ruth@')) {
+    if (creator.includes('ruth')) {
+      return true;
+    }
+  }
+
+  // Sunday School
+  if (admName.includes('sunday school') || admEmail.includes('childrenchurch@')) {
+    if (creator.includes('sunday school') || creator.includes('children church')) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
 
 

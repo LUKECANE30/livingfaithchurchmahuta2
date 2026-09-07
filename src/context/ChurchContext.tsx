@@ -131,7 +131,7 @@ const defaultFilters: MemberFilters = {
 const ChurchContext = createContext<ChurchContextType | undefined>(undefined);
 
 export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { adminProfile } = useAuth();
+  const { adminProfile, user } = useAuth();
   const [allMembers, setAllMembers] = useState<Member[]>([]);
   const [settings, setSettings] = useState<ChurchSettings>(DEFAULT_CHURCH_SETTINGS);
   const [loading, setLoading] = useState<boolean>(true);
@@ -264,12 +264,12 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     );
 
-    // 2. Automated background reconciliation algorithm: regularly checks database every 30s, on window focus, and on reconnect
+    // 2. Automated background reconciliation algorithm: regularly checks database every 10s, on window focus, and on reconnect
     const unsubscribePeriodic = startPeriodicMemberSync((updatedMembers) => {
       setAllMembers(updatedMembers);
       setLastDatabaseSyncTime(new Date());
       setDiagnostics(getStorageDiagnostics());
-    }, 30);
+    }, 10);
 
     return () => {
       unsubscribeSnapshot();
@@ -666,8 +666,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const addNewMember = async (
     data: Omit<Member, 'id' | 'createdAt' | 'updatedAt' | 'isDeleted'>
   ): Promise<Member> => {
-    const adminUid = adminProfile?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || 'Administrator';
+    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
     const created = await createMember(data, adminUid, adminName);
     
     // Immediately update local state optimistically
@@ -685,8 +685,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const editMember = async (memberId: string, updates: Partial<Member>): Promise<Member> => {
-    const adminUid = adminProfile?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || 'Administrator';
+    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
     const updated = await updateMember(memberId, updates, adminUid, adminName);
 
     // Immediately update local state optimistically
@@ -707,8 +707,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const removeMember = async (memberId: string): Promise<void> => {
-    const adminUid = adminProfile?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || 'Administrator';
+    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
     await softDeleteMember(memberId, adminUid, adminName);
 
     setAllMembers((prev) =>
@@ -723,8 +723,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const restoreDeletedMember = async (memberId: string): Promise<void> => {
-    const adminUid = adminProfile?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || 'Administrator';
+    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
+    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
     await restoreMember(memberId, adminUid, adminName);
 
     setAllMembers((prev) =>
