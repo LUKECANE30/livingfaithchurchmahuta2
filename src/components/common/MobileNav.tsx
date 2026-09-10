@@ -40,8 +40,8 @@ export const MobileNav: React.FC<MobileNavProps> = ({
     { id: 'birthdays', label: 'Birthday System', icon: Cake, badge: birthdaysToday.length > 0 ? `${birthdaysToday.length} today` : null, superAdminOnly: false },
     { id: 'departments', label: 'Departments & WSF', icon: Building2, badge: null, superAdminOnly: false },
     { id: 'reports', label: 'Reports & Analytics', icon: BarChart3, badge: null, superAdminOnly: false },
-    { id: 'administrators', label: 'Administrator Access', icon: ShieldCheck, badge: null, superAdminOnly: true },
-    { id: 'settings', label: 'Church Settings', icon: Settings, badge: null, superAdminOnly: true },
+    { id: 'administrators', label: 'Administrator Access', icon: ShieldCheck, badge: null, superAdminOnly: false },
+    { id: 'settings', label: 'Church Settings', icon: Settings, badge: null, superAdminOnly: false },
     { id: 'audit_logs', label: 'Security Audit Logs', icon: History, badge: null, superAdminOnly: false },
   ];
 

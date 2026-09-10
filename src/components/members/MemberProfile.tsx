@@ -37,7 +37,7 @@ export const MemberProfile: React.FC<MemberProfileProps> = ({
   memberId,
   onNavigate,
 }) => {
-  const { members, settings, removeMember, assignMemberWSFUnit, allUnits } = useChurch();
+  const { members, allMembers, settings, removeMember, assignMemberWSFUnit, allUnits } = useChurch();
   const { isSuperAdmin } = useAuth();
 
   const [showDeleteModal, setShowDeleteModal] = useState<boolean>(false);
@@ -46,7 +46,16 @@ export const MemberProfile: React.FC<MemberProfileProps> = ({
   const [selectedWSF, setSelectedWSF] = useState<string>('');
   const [isSavingWSF, setIsSavingWSF] = useState<boolean>(false);
 
-  const member = members.find((m) => m.memberId === memberId || m.id === memberId);
+  const member = useMemo(() => {
+    const target = (memberId || '').toUpperCase().trim();
+    return (
+      (allMembers || members).find(
+        (m) =>
+          (m.memberId && m.memberId.toUpperCase().trim() === target) ||
+          (m.id && m.id.toUpperCase().trim() === target)
+      ) || null
+    );
+  }, [memberId, allMembers, members]);
 
   const deptMemberCount = useMemo(() => {
     if (!member) return 0;

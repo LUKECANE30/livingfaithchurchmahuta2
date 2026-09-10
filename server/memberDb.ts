@@ -34,6 +34,9 @@ const DATA_DIR = path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'church_members_db.json');
 const SEED_FILE = path.join(DATA_DIR, 'seed_members.json');
 
+// Canonical list of duplicate IDs removed from the system
+export const KNOWN_REMOVED_DUPLICATE_IDS = ['LFCM-000045', 'LFCM-000050', 'LFCM-000056'];
+
 // In-memory cache for ultra-fast queries and thread safety
 let membersCache: ServerMember[] | null = null;
 
@@ -94,7 +97,9 @@ export const initMembersDb = (): ServerMember[] => {
       const raw = fs.readFileSync(DB_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        membersCache = parsed.map(sanitizeServerMember);
+        membersCache = parsed
+          .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.memberId) && !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.id))
+          .map(sanitizeServerMember);
         return membersCache;
       }
     }
@@ -106,7 +111,9 @@ export const initMembersDb = (): ServerMember[] => {
       seedData = JSON.parse(rawSeed);
     }
 
-    membersCache = seedData.map(sanitizeServerMember);
+    membersCache = seedData
+      .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.memberId) && !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.id))
+      .map(sanitizeServerMember);
     persistMembersToDisk(membersCache);
     return membersCache;
   } catch (err) {
@@ -192,9 +199,11 @@ export const syncMembersBatch = (
   const current = getAllMembers();
   const map = new Map<string, ServerMember>();
 
-  // Populate existing map
+  // Populate existing map, filtering out any known removed duplicate IDs
   for (const m of current) {
-    map.set(m.memberId.toUpperCase(), m);
+    if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(m.memberId.toUpperCase())) {
+      map.set(m.memberId.toUpperCase(), m);
+    }
   }
 
   let newOrUpdatedCount = 0;
@@ -203,6 +212,9 @@ export const syncMembersBatch = (
     if (!raw || (!raw.memberId && !raw.id)) continue;
     const sanitized = sanitizeServerMember(raw);
     const key = sanitized.memberId.toUpperCase();
+    if (KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
+      continue; // Never re-add removed duplicate records
+    }
     const existing = map.get(key);
 
     if (!existing) {
@@ -227,6 +239,54 @@ export const syncMembersBatch = (
     totalCount: mergedList.length,
     newOrUpdated: newOrUpdatedCount,
     members: mergedList
+  };
+};
+
+export const deduplicateMembersServer = (): { removedCount: number; remainingCount: number; members: ServerMember[] } => {
+  const current = getAllMembers();
+  let removedCount = 0;
+
+  // 1. Filter out known duplicate IDs
+  const afterKnownRemoved = current.filter((m) => {
+    if (KNOWN_REMOVED_DUPLICATE_IDS.includes(m.memberId.toUpperCase())) {
+      removedCount++;
+      return false;
+    }
+    return true;
+  });
+
+  // 2. Identify duplicate pairs by normalized name and phone number
+  const seen = new Map<string, ServerMember>();
+  const deduplicated: ServerMember[] = [];
+
+  for (const member of afterKnownRemoved) {
+    const normPhone = (member.phoneNumber || '').replace(/[^0-9]/g, '').slice(-10);
+    const normName = member.fullName.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const key = normPhone ? `${normName}_${normPhone}` : `${normName}_${member.dateOfBirth}`;
+
+    if (!seen.has(key)) {
+      seen.set(key, member);
+      deduplicated.push(member);
+    } else {
+      // Merge best fields (e.g. photo, notes) into existing record
+      const existing = seen.get(key)!;
+      if (!existing.photoURL && member.photoURL) {
+        existing.photoURL = member.photoURL;
+      }
+      if ((member.notes || '').length > (existing.notes || '').length) {
+        existing.notes = member.notes;
+      }
+      removedCount++;
+    }
+  }
+
+  membersCache = deduplicated;
+  persistMembersToDisk(deduplicated);
+
+  return {
+    removedCount,
+    remainingCount: deduplicated.length,
+    members: deduplicated
   };
 };
 

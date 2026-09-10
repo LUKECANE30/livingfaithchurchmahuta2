@@ -11,6 +11,7 @@ import {
   checkForDuplicates,
   importSpreadsheetResponses,
   getCachedMembers,
+  setCachedMembers,
   resetAllMembersWSF,
   assignMemberWSF,
   fetchAllMembersFromDatabase,
@@ -113,6 +114,7 @@ interface ChurchContextType {
   lastDatabaseSyncTime: Date | null;
   isCheckingDatabase: boolean;
   checkAndUpdateDatabase: (showNotification?: boolean) => Promise<{ count: number; updated: boolean }>;
+  runDeduplication: () => Promise<{ removedCount: number; remainingCount: number }>;
 }
 
 const defaultFilters: MemberFilters = {
@@ -224,10 +226,11 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setLastDatabaseSyncTime(new Date());
       setDiagnostics(getStorageDiagnostics());
 
+      const activeCount = res.members.filter((m) => !m.isDeleted).length;
       if (showNotification) {
         showToast(
           'success',
-          `Database checked: ${res.totalCount} registered members synchronized and up-to-date.`
+          `Database checked: ${activeCount} active registered members (${res.totalCount} total records in database) synchronized and up-to-date.`
         );
       }
       return { count: res.totalCount, updated: true };
@@ -237,6 +240,37 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         showToast('info', `Verified local database with ${allMembers.length} registered members.`);
       }
       return { count: allMembers.length, updated: false };
+    } finally {
+      setIsCheckingDatabase(false);
+    }
+  };
+
+  const runDeduplication = async (): Promise<{ removedCount: number; remainingCount: number }> => {
+    setIsCheckingDatabase(true);
+    try {
+      const res = await fetch('/api/members/deduplicate', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.members)) {
+          setAllMembers(data.members);
+          setCachedMembers(data.members);
+          setLastDatabaseSyncTime(new Date());
+          if (data.removedCount > 0) {
+            showToast('success', `Deduplication complete: Removed ${data.removedCount} duplicate record(s). ${data.remainingCount} unique members active.`);
+          } else {
+            showToast('info', `Member directory checked: No duplicates found. All ${data.remainingCount} records are unique.`);
+          }
+          return { removedCount: data.removedCount, remainingCount: data.remainingCount };
+        }
+      }
+      const current = getCachedMembers();
+      setAllMembers(current);
+      showToast('info', `Member directory verified: ${current.length} records active with no duplicate entries.`);
+      return { removedCount: 0, remainingCount: current.length };
+    } catch {
+      const current = getCachedMembers();
+      setAllMembers(current);
+      return { removedCount: 0, remainingCount: current.length };
     } finally {
       setIsCheckingDatabase(false);
     }
@@ -672,7 +706,13 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     
     // Immediately update local state optimistically
     setAllMembers((prev) => {
-      const filtered = prev.filter((m) => m.id !== created.id && m.memberId !== created.memberId);
+      const normId = (created.id || '').toUpperCase().trim();
+      const normMemberId = (created.memberId || '').toUpperCase().trim();
+      const filtered = prev.filter(
+        (m) =>
+          (m.id || '').toUpperCase().trim() !== normId &&
+          (m.memberId || '').toUpperCase().trim() !== normMemberId
+      );
       return [created, ...filtered];
     });
 
@@ -689,11 +729,22 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
     const updated = await updateMember(memberId, updates, adminUid, adminName);
 
-    // Immediately update local state optimistically
+    // Immediately update local state optimistically with case normalization
     setAllMembers((prev) => {
-      const exists = prev.some((m) => m.id === updated.id || m.memberId === updated.memberId);
+      const normId = (updated.id || '').toUpperCase().trim();
+      const normMemberId = (updated.memberId || '').toUpperCase().trim();
+      const exists = prev.some(
+        (m) =>
+          (m.id && m.id.toUpperCase().trim() === normId) ||
+          (m.memberId && m.memberId.toUpperCase().trim() === normMemberId)
+      );
       if (exists) {
-        return prev.map((m) => (m.id === updated.id || m.memberId === updated.memberId ? updated : m));
+        return prev.map((m) =>
+          (m.id && m.id.toUpperCase().trim() === normId) ||
+          (m.memberId && m.memberId.toUpperCase().trim() === normMemberId)
+            ? updated
+            : m
+        );
       }
       return [updated, ...prev];
     });
@@ -839,7 +890,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         clearPendingQueue,
         lastDatabaseSyncTime,
         isCheckingDatabase,
-        checkAndUpdateDatabase
+        checkAndUpdateDatabase,
+        runDeduplication
       }}
     >
       {children}

@@ -45,13 +45,22 @@ export const logAuditEvent = async (
   const { id: _, ...logWithoutId } = newLog;
   addToSyncQueue('LOG_AUDIT', 'auditLogs', logId, logWithoutId, `Audit: ${action} - ${description.substring(0, 40)}`);
 
-  // 3. If online, attempt direct write to Cloud Firestore
+  // 3. Central Server API write (asynchronous background persistence)
+  try {
+    fetch('/api/audit-logs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newLog)
+    }).catch(() => {});
+  } catch {
+    // ignore
+  }
+
+  // 4. Non-blocking asynchronous write to Cloud Firestore
   if (isEffectiveOnline()) {
-    try {
-      await addDoc(collection(db, AUDIT_COLLECTION), logWithoutId);
-    } catch (err) {
+    addDoc(collection(db, AUDIT_COLLECTION), logWithoutId).catch((err) => {
       console.warn("Could not save audit log to Firestore immediately, queued for sync:", err);
-    }
+    });
   }
 };
 

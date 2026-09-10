@@ -1,9 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useChurch } from '../../context/ChurchContext';
 import { useAuth } from '../../context/AuthContext';
 import { Member, Gender, MembershipStatus, BaptismStatus, MaritalStatus } from '../../types';
 import { compressImage, formatFileSize, getInitialsAvatar } from '../../lib/imageUtils';
-import { checkForDuplicates, uploadMemberPhoto, deleteMemberPhoto } from '../../services/memberService';
+import { checkForDuplicates, uploadMemberPhoto, deleteMemberPhoto, getCachedMembers } from '../../services/memberService';
 import { sanitizeErrorMessage } from '../../lib/errorSanitizer';
 import {
   UserPlus,
@@ -38,11 +38,27 @@ export const MemberForm: React.FC<MemberFormProps> = ({
   memberIdToEdit,
   onNavigate,
 }) => {
-  const { members, settings, addNewMember, editMember, getNextId, showToast } = useChurch();
+  const { members, allMembers, settings, addNewMember, editMember, getNextId, showToast } = useChurch();
   const { adminProfile } = useAuth();
   const isEdit = !!memberIdToEdit;
 
-  const existingMember = isEdit ? members.find((m) => m.memberId === memberIdToEdit || m.id === memberIdToEdit) : null;
+  const existingMember = useMemo(() => {
+    if (!isEdit || !memberIdToEdit) return null;
+    const target = memberIdToEdit.toUpperCase().trim();
+    return (
+      (allMembers || members).find(
+        (m) =>
+          (m.memberId && m.memberId.toUpperCase().trim() === target) ||
+          (m.id && m.id.toUpperCase().trim() === target)
+      ) ||
+      getCachedMembers().find(
+        (m) =>
+          (m.memberId && m.memberId.toUpperCase().trim() === target) ||
+          (m.id && m.id.toUpperCase().trim() === target)
+      ) ||
+      null
+    );
+  }, [isEdit, memberIdToEdit, allMembers, members]);
 
   // Local storage draft key
   const DRAFT_KEY = isEdit && memberIdToEdit
@@ -83,9 +99,20 @@ export const MemberForm: React.FC<MemberFormProps> = ({
   const [draftSavedAt, setDraftSavedAt] = useState<string | null>(null);
   const [draftRestored, setDraftRestored] = useState<boolean>(false);
   const [isInitialLoadDone, setIsInitialLoadDone] = useState<boolean>(false);
+  const isInitializedRef = useRef<string | null>(null);
 
   // Initialize or Load Form (with Local Storage Draft Auto-Recovery)
   useEffect(() => {
+    const currentKey = isEdit ? (memberIdToEdit || 'edit') : 'new';
+    if (isInitializedRef.current === currentKey && isInitialLoadDone) {
+      return;
+    }
+
+    if (isEdit && !existingMember) {
+      // Waiting for member record to resolve
+      return;
+    }
+
     let initialMemberId = '';
     let initialFullName = '';
     let initialPhone = '';
@@ -194,8 +221,9 @@ export const MemberForm: React.FC<MemberFormProps> = ({
     setPhotoPreview(initialPhotoURL);
     setExistingPhotoPath(initialPhotoPath);
 
+    isInitializedRef.current = currentKey;
     setIsInitialLoadDone(true);
-  }, [isEdit, existingMember, settings, DRAFT_KEY]);
+  }, [isEdit, memberIdToEdit, existingMember, settings.departments, DRAFT_KEY, isInitialLoadDone, getNextId]);
 
   // Automatic Local Storage Auto-Save Effect (Debounced)
   useEffect(() => {
@@ -416,22 +444,30 @@ export const MemberForm: React.FC<MemberFormProps> = ({
       let finalPhotoURL = photoPreview;
       let finalPhotoPath = existingPhotoPath;
 
-      // If user chose a new photo file, upload to Firebase Storage
+      let finalMemberId = memberId.trim();
+      if (!finalMemberId) {
+        if (isEdit && memberIdToEdit) {
+          finalMemberId = memberIdToEdit.trim();
+        } else {
+          finalMemberId = await getNextId();
+        }
+        setMemberId(finalMemberId);
+      }
+
+      // If user chose a new photo file, upload to Storage (with fast timeout fallback)
       if (selectedImageBlob) {
-        const uploadResult = await uploadMemberPhoto(memberId, selectedImageBlob);
-        finalPhotoURL = uploadResult.photoURL;
-        finalPhotoPath = uploadResult.photoPath;
+        try {
+          const uploadResult = await uploadMemberPhoto(finalMemberId, selectedImageBlob);
+          finalPhotoURL = uploadResult.photoURL;
+          finalPhotoPath = uploadResult.photoPath;
+        } catch (uploadErr) {
+          console.warn("Photo upload note:", uploadErr);
+        }
       } else if (!photoPreview && existingPhotoPath) {
         // Photo was cleared
         await deleteMemberPhoto(existingPhotoPath);
         finalPhotoURL = '';
         finalPhotoPath = '';
-      }
-
-      let finalMemberId = memberId.trim();
-      if (!finalMemberId) {
-        finalMemberId = await getNextId();
-        setMemberId(finalMemberId);
       }
 
       const memberPayload = {
@@ -455,14 +491,15 @@ export const MemberForm: React.FC<MemberFormProps> = ({
         photoPath: finalPhotoPath || '',
       };
 
-      if (isEdit && existingMember) {
-        await editMember(existingMember.memberId, memberPayload);
+      if (isEdit) {
+        const targetId = (existingMember?.memberId || memberIdToEdit || finalMemberId).trim();
+        await editMember(targetId, memberPayload);
         try {
           localStorage.removeItem(DRAFT_KEY);
         } catch {
           // ignore
         }
-        onNavigate('profile', finalMemberId);
+        onNavigate('profile', targetId);
       } else {
         const created = await addNewMember(memberPayload);
         try {
@@ -948,12 +985,12 @@ export const MemberForm: React.FC<MemberFormProps> = ({
               type="submit"
               id="member-form-save-btn"
               disabled={loading}
-              className="w-full sm:w-auto px-8 py-3 rounded-xl bg-gradient-to-r from-red-600 to-red-700 hover:from-red-700 hover:to-red-800 text-white text-sm font-bold shadow-md hover:shadow-lg shadow-red-600/20 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50"
+              className="w-full sm:w-auto px-8 py-3 rounded-xl bg-gradient-to-r from-red-600 to-red-700 hover:from-red-700 hover:to-red-800 text-white text-sm font-bold shadow-md hover:shadow-lg shadow-red-600/20 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-60 cursor-pointer disabled:cursor-not-allowed"
             >
               {loading ? (
                 <>
                   <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  <span>Saving Member to Firebase...</span>
+                  <span>{isEdit ? 'Updating Profile...' : 'Saving Member...'}</span>
                 </>
               ) : (
                 <>

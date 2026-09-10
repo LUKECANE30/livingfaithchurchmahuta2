@@ -7,6 +7,7 @@ import {
   upsertMember,
   deleteMemberById,
   syncMembersBatch,
+  deduplicateMembersServer,
   getChurchSettingsServer,
   saveChurchSettingsServer,
   saveAuditLogServer,
@@ -401,6 +402,34 @@ app.post('/api/members/sync', (req: CustomRequest, res: Response, next: NextFunc
       totalCount: result.totalCount,
       activeCount: result.members.filter((m) => !m.isDeleted).length,
       newOrUpdated: result.newOrUpdated,
+      members: result.members,
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Admin Deduplication Trigger Route
+app.post('/api/members/deduplicate', (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const result = deduplicateMembersServer();
+    const active = result.members.filter((m) => !m.isDeleted);
+
+    broadcastMemberEvent('members_updated', {
+      action: 'DEDUPLICATED',
+      totalCount: result.remainingCount,
+      activeCount: active.length,
+      removedCount: result.removedCount,
+      timestamp: new Date().toISOString()
+    });
+
+    res.json({
+      success: true,
+      removedCount: result.removedCount,
+      remainingCount: result.remainingCount,
+      activeCount: active.length,
       members: result.members,
       timestamp: new Date().toISOString(),
       requestId: req.requestId

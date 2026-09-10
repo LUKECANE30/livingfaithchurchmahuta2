@@ -101,6 +101,8 @@ export const SEED_MEMBERS: Member[] = IMPORTED_RESPONSES.map((item, idx) => ({
 }));
 
 const WSF_RESET_MIGRATION_KEY = 'wsf_manual_assignment_reset_v2';
+export const KNOWN_REMOVED_DUPLICATE_IDS = ['LFCM-000045', 'LFCM-000050', 'LFCM-000056'];
+const DEDUPLICATION_MIGRATION_KEY = 'church_members_dedup_v2';
 
 // Overlay any pending offline queue items onto the member list so uncommitted offline changes take precedence
 export const overlayPendingOfflineChanges = (list: Member[]): Member[] => {
@@ -142,12 +144,13 @@ export const overlayPendingOfflineChanges = (list: Member[]): Member[] => {
   }
 };
 
-// Read cached members locally with one-time reset of legacy auto-assigned WSF units
+// Read cached members locally with one-time reset of legacy auto-assigned WSF units and duplicate removal
 export const getCachedMembers = (): Member[] => {
   let baseList: Member[] = [];
   try {
     const raw = localStorage.getItem(LOCAL_MEMBERS_KEY);
     const hasReset = localStorage.getItem(WSF_RESET_MIGRATION_KEY);
+    const hasDedup = localStorage.getItem(DEDUPLICATION_MIGRATION_KEY);
 
     if (raw) {
       let parsed = JSON.parse(raw);
@@ -158,7 +161,6 @@ export const getCachedMembers = (): Member[] => {
             ...m,
             unit: '' // Cleared so members and Super Admin can assign manually
           }));
-          localStorage.setItem(LOCAL_MEMBERS_KEY, JSON.stringify(parsed));
           localStorage.setItem(WSF_RESET_MIGRATION_KEY, 'true');
 
           // Asynchronously clear in Firestore in background without blocking
@@ -172,18 +174,52 @@ export const getCachedMembers = (): Member[] => {
           }, 500);
         }
 
-        if (parsed.length >= SEED_MEMBERS.length) {
-          baseList = parsed.map((m) => sanitizeMember(m));
-        } else if (parsed.length > 0) {
-          const existingIds = new Set(parsed.map((m: Partial<Member>) => (m.memberId || m.id || '').toUpperCase()));
-          const merged = [...parsed.map(sanitizeMember)];
-          for (const s of SEED_MEMBERS) {
-            if (!existingIds.has(s.memberId.toUpperCase())) {
-              merged.push(sanitizeMember(s));
+        // Automatic purge of removed duplicate IDs
+        parsed = parsed.filter((m: Partial<Member>) => {
+          const id = (m.memberId || m.id || '').toUpperCase();
+          return !KNOWN_REMOVED_DUPLICATE_IDS.includes(id);
+        });
+
+        if (!hasDedup) {
+          localStorage.setItem(DEDUPLICATION_MIGRATION_KEY, 'true');
+          // Asynchronously delete duplicate documents from Firestore if present
+          setTimeout(() => {
+            KNOWN_REMOVED_DUPLICATE_IDS.forEach((dupId) => {
+              try {
+                const docRef = doc(db, MEMBERS_COLLECTION, dupId);
+                deleteDoc(docRef).catch(() => {});
+              } catch {}
+            });
+          }, 600);
+        }
+
+        const map = new Map<string, Member>();
+        // Ensure all baseline SEED_MEMBERS (including spreadsheet imports) are always present
+        for (const s of SEED_MEMBERS) {
+          const sanitized = sanitizeMember(s);
+          const key = sanitized.memberId.toUpperCase();
+          if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
+            map.set(key, sanitized);
+          }
+        }
+        // Overlay existing cached records (retaining user modifications & offline records)
+        for (const rawItem of parsed) {
+          const sanitized = sanitizeMember(rawItem);
+          const key = (sanitized.memberId || sanitized.id || '').toUpperCase();
+          if (key && !KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
+            if (map.has(key)) {
+              map.set(key, { ...map.get(key)!, ...sanitized });
+            } else {
+              map.set(key, sanitized);
             }
           }
-          baseList = merged;
         }
+        baseList = Array.from(map.values()).filter(
+          (m) => !KNOWN_REMOVED_DUPLICATE_IDS.includes((m.memberId || m.id || '').toUpperCase())
+        );
+        try {
+          localStorage.setItem(LOCAL_MEMBERS_KEY, JSON.stringify(baseList));
+        } catch {}
       }
     } else if (!hasReset) {
       localStorage.setItem(WSF_RESET_MIGRATION_KEY, 'true');
@@ -193,7 +229,9 @@ export const getCachedMembers = (): Member[] => {
   }
 
   if (baseList.length === 0) {
-    baseList = SEED_MEMBERS.map((m) => sanitizeMember(m));
+    baseList = SEED_MEMBERS
+      .filter((m) => !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.memberId.toUpperCase()))
+      .map((m) => sanitizeMember(m));
   }
 
   return overlayPendingOfflineChanges(baseList);
@@ -202,7 +240,9 @@ export const getCachedMembers = (): Member[] => {
 // Write members to cache
 export const setCachedMembers = (members: Member[]): void => {
   try {
-    const sanitized = members.map((m) => sanitizeMember(m));
+    const sanitized = members
+      .filter((m) => !KNOWN_REMOVED_DUPLICATE_IDS.includes((m.memberId || m.id || '').toUpperCase()))
+      .map((m) => sanitizeMember(m));
     localStorage.setItem(LOCAL_MEMBERS_KEY, JSON.stringify(sanitized));
   } catch {
     // ignore
@@ -294,23 +334,35 @@ export const subscribeToMembers = (
           // Always merge with existing cached / central server members so new members from other admins are never lost
           const currentCached = getCachedMembers();
           const map = new Map<string, Member>();
+          for (const s of SEED_MEMBERS) {
+            const key = s.memberId.toUpperCase();
+            if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
+              map.set(key, s);
+            }
+          }
           for (const m of currentCached) {
-            map.set((m.memberId || m.id).toUpperCase(), m);
+            const key = (m.memberId || m.id).toUpperCase();
+            if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
+              map.set(key, m);
+            }
           }
           for (const m of membersList) {
             const key = (m.memberId || m.id).toUpperCase();
+            if (KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) continue;
             if (!map.has(key)) {
               map.set(key, m);
             } else {
               const existing = map.get(key)!;
               const snapTime = new Date(m.updatedAt || m.createdAt || 0).getTime();
               const existTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-              if (snapTime > existTime) {
+              if (snapTime >= existTime) {
                 map.set(key, { ...existing, ...m });
               }
             }
           }
-          const merged = Array.from(map.values());
+          const merged = Array.from(map.values()).filter(
+            (m) => !KNOWN_REMOVED_DUPLICATE_IDS.includes((m.memberId || m.id).toUpperCase())
+          );
           const finalWithPending = overlayPendingOfflineChanges(merged);
           setCachedMembers(finalWithPending);
           callback(finalWithPending);
@@ -402,7 +454,9 @@ export const fetchAllMembersFromDatabase = async (
     if (syncRes.ok) {
       const syncData = await syncRes.json();
       if (syncData.success && Array.isArray(syncData.members)) {
-        combinedMembers = syncData.members.map(sanitizeMember);
+        combinedMembers = syncData.members
+          .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes((m.memberId || m.id || '').toUpperCase()))
+          .map(sanitizeMember);
         source = 'database';
         newOrUpdatedCount = syncData.newOrUpdated || 0;
       }
@@ -412,7 +466,9 @@ export const fetchAllMembersFromDatabase = async (
       if (getRes.ok) {
         const getData = await getRes.json();
         if (getData.success && Array.isArray(getData.members)) {
-          combinedMembers = getData.members.map(sanitizeMember);
+          combinedMembers = getData.members
+            .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes((m.memberId || m.id || '').toUpperCase()))
+            .map(sanitizeMember);
           source = 'database';
         }
       }
@@ -439,9 +495,10 @@ export const fetchAllMembersFromDatabase = async (
 
         const existingIds = new Set(combinedMembers.map((m) => (m.memberId || m.id || '').toUpperCase()));
         for (const m of dbMembers) {
-          if (!existingIds.has((m.memberId || m.id || '').toUpperCase())) {
+          const key = (m.memberId || m.id || '').toUpperCase();
+          if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(key) && !existingIds.has(key)) {
             combinedMembers.push(m);
-            existingIds.add((m.memberId || m.id || '').toUpperCase());
+            existingIds.add(key);
             newOrUpdatedCount++;
           }
         }
@@ -652,7 +709,10 @@ export const deleteMemberPhoto = async (photoPath?: string): Promise<void> => {
   if (!photoPath || photoPath.startsWith('local-photos/')) return;
   try {
     const storageRef = ref(storage, photoPath);
-    await deleteObject(storageRef);
+    await Promise.race([
+      deleteObject(storageRef),
+      new Promise<void>((resolve) => setTimeout(resolve, 1500))
+    ]);
   } catch (error) {
     console.warn("Could not delete photo from storage:", error);
   }
@@ -681,7 +741,11 @@ export const createMember = async (
 
   // 1. Update local cache immediately for instant UI feedback (Local store first)
   const cached = getCachedMembers();
-  const filtered = cached.filter((m) => m.id !== newMember.id && m.memberId !== newMember.memberId);
+  const normalizedId = docId.toUpperCase().trim();
+  const filtered = cached.filter((m) => 
+    (m.id || '').toUpperCase().trim() !== normalizedId && 
+    (m.memberId || '').toUpperCase().trim() !== normalizedId
+  );
   const updatedCache = [newMember, ...filtered];
   setCachedMembers(updatedCache);
 
@@ -697,15 +761,18 @@ export const createMember = async (
     `Registered new member: ${newMember.fullName} (${newMember.memberId})`
   );
 
-  // 4. Send directly to Central Server API (persists across all administrators immediately)
+  // 4. Send directly to Central Server API with timeout
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
     const apiRes = await fetch('/api/members', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...newMember, adminName: adminName || adminUid })
+      body: JSON.stringify({ ...newMember, adminName: adminName || adminUid }),
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
     if (apiRes.ok) {
-      // Confirmed saved on central database: safely remove from offline retry queue
       removeFromSyncQueue(newMember.id);
     }
   } catch (err) {
@@ -720,20 +787,16 @@ export const createMember = async (
     });
   }
 
-  // 5. Log audit event
-  try {
-    await logAuditEvent(
-      'MEMBER_CREATED',
-      adminUid,
-      adminName,
-      'member',
-      `Registered new church member: ${newMember.fullName} (${newMember.memberId})`,
-      newMember.memberId,
-      { department: newMember.department, unit: newMember.unit, registeredBy: adminName }
-    );
-  } catch (error) {
-    console.warn("Audit log note:", error);
-  }
+  // 6. Log audit event in background
+  logAuditEvent(
+    'MEMBER_CREATED',
+    adminUid,
+    adminName,
+    'member',
+    `Registered new church member: ${newMember.fullName} (${newMember.memberId})`,
+    newMember.memberId,
+    { department: newMember.department, unit: newMember.unit, registeredBy: adminName }
+  ).catch(() => {});
 
   return newMember;
 };
@@ -746,7 +809,11 @@ export const updateMember = async (
   adminName: string
 ): Promise<Member> => {
   const cached = getCachedMembers();
-  const existing = cached.find((m) => m.memberId === memberId || m.id === memberId);
+  const normalizedTarget = (memberId || '').toUpperCase().trim();
+  const existing = cached.find((m) => 
+    (m.memberId && m.memberId.toUpperCase().trim() === normalizedTarget) || 
+    (m.id && m.id.toUpperCase().trim() === normalizedTarget)
+  );
 
   const merged: Partial<Member> = {
     ...(existing || {}),
@@ -760,9 +827,13 @@ export const updateMember = async (
   const updatedMember: Member = sanitizeMember(merged);
 
   const updatedCache = cached.map((m) =>
-    m.memberId === memberId || m.id === memberId ? updatedMember : m
+    (m.memberId && m.memberId.toUpperCase().trim() === normalizedTarget) ||
+    (m.id && m.id.toUpperCase().trim() === normalizedTarget) ? updatedMember : m
   );
-  if (!updatedCache.some((m) => m.memberId === memberId || m.id === memberId)) {
+  if (!updatedCache.some((m) => 
+    (m.memberId && m.memberId.toUpperCase().trim() === normalizedTarget) ||
+    (m.id && m.id.toUpperCase().trim() === normalizedTarget)
+  )) {
     updatedCache.unshift(updatedMember);
   }
   setCachedMembers(updatedCache);
@@ -779,13 +850,17 @@ export const updateMember = async (
     `Updated profile for: ${updatedMember.fullName} (${updatedMember.memberId})`
   );
 
-  // Send directly to Central Server API
+  // Send directly to Central Server API with timeout
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
     const apiRes = await fetch(`/api/members/${encodeURIComponent(updatedMember.memberId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...updatedMember, adminName: adminName || adminUid })
+      body: JSON.stringify({ ...updatedMember, adminName: adminName || adminUid }),
+      signal: controller.signal
     });
+    clearTimeout(timeoutId);
     if (apiRes.ok) {
       removeFromSyncQueue(updatedMember.id);
     }
@@ -801,19 +876,15 @@ export const updateMember = async (
     });
   }
 
-  try {
-    await logAuditEvent(
-      'MEMBER_UPDATED',
-      adminUid,
-      adminName,
-      'member',
-      `Updated profile for member: ${updatedMember.fullName} (${updatedMember.memberId})`,
-      updatedMember.memberId,
-      updates
-    );
-  } catch (error) {
-    console.warn("Audit log update note:", error);
-  }
+  logAuditEvent(
+    'MEMBER_UPDATED',
+    adminUid,
+    adminName,
+    'member',
+    `Updated profile for member: ${updatedMember.fullName} (${updatedMember.memberId})`,
+    updatedMember.memberId,
+    updates
+  ).catch(() => {});
 
   return updatedMember;
 };
@@ -1030,6 +1101,15 @@ export const importSpreadsheetResponses = async (adminUid = 'admin', adminName =
   // Save to local cache
   setCachedMembers(mergedMembers);
 
+  // Sync to Central Database Server
+  try {
+    fetch('/api/members/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ members: mergedMembers, adminName })
+    }).catch(() => {});
+  } catch {}
+
   // Sync to Firestore
   try {
     for (const member of mergedMembers) {
@@ -1138,25 +1218,31 @@ export const isMemberRegisteredByAdmin = (
   const admEmail = (admin.email || '').toLowerCase().trim();
   const admUid = (admin.uid || '').toLowerCase().trim();
 
+  // Direct string equality or reciprocal inclusions
   if (admName && (creator === admName || creator.includes(admName) || admName.includes(creator))) return true;
   if (admEmail && (creator === admEmail || creator.includes(admEmail) || admEmail.includes(creator))) return true;
-  if (admUid && creator.includes(admUid)) return true;
+  if (admUid && (creator === admUid || creator.includes(admUid))) return true;
 
-  // Luke Jireh Cane / Super Admin aliases
-  if (admEmail === 'lukejirehcane@gmail.com' || admin.role === 'super_admin') {
+  // Super Admin (Luke Jireh Cane) & Lead Administration:
+  // Baseline database records authored as "Administrator", "admin", or "Spreadsheet Import"
+  // belong to the church registry under the Super Admin / Lead Administration's custody.
+  const isSuperAdmin = admin.role === 'super_admin' || admEmail === 'lukejirehcane@gmail.com' || admName.includes('luke');
+  const isGeneralChurchAdmin = admName.includes('church administrator') || admEmail.includes('admin@');
+
+  if (isSuperAdmin || isGeneralChurchAdmin) {
     if (
+      creator === 'administrator' ||
+      creator === 'admin' ||
+      creator === 'church admin' ||
+      creator.includes('church administrator') ||
+      creator.includes('super admin') ||
       creator.includes('luke') ||
       creator.includes('pastor luke') ||
-      creator.includes('super admin') ||
-      creator.includes('cane')
+      creator.includes('cane') ||
+      creator.includes('spreadsheet') ||
+      creator.includes('import') ||
+      creator.includes('form')
     ) {
-      return true;
-    }
-  }
-
-  // General Church Administrator
-  if (admName.includes('church administrator') || admEmail.includes('admin@')) {
-    if (creator === 'administrator' || creator === 'church admin' || creator.includes('church administrator')) {
       return true;
     }
   }

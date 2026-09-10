@@ -202,20 +202,21 @@ export const Header: React.FC<HeaderProps> = ({
                     </span>
                   </button>
 
-                  {isSuperAdmin && (
-                    <button
-                      onClick={() => {
-                        setShowProfileMenu(false);
-                        onNavigate('administrators');
-                      }}
-                      className="w-full text-left px-4 py-2 text-xs text-slate-700 hover:bg-slate-50 hover:text-black flex items-center justify-between font-medium"
-                    >
-                      <span className="flex items-center gap-2">
-                        <ShieldCheck className="w-4 h-4 text-red-600" />
-                        Administrator Access Console
-                      </span>
-                    </button>
-                  )}
+                  <button
+                    onClick={() => {
+                      setShowProfileMenu(false);
+                      onNavigate('administrators');
+                    }}
+                    className="w-full text-left px-4 py-2 text-xs text-slate-700 hover:bg-slate-50 hover:text-black flex items-center justify-between font-medium"
+                  >
+                    <span className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-red-600" />
+                      Administrator Access Console
+                    </span>
+                    <span className="text-[10px] text-slate-400 font-semibold">
+                      {isSuperAdmin ? 'Manage' : 'Roster'}
+                    </span>
+                  </button>
 
                   <button
                     onClick={() => {

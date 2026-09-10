@@ -1,17 +1,17 @@
 [
   {
-    "uid": "super_admin_luke",
+    "uid": "jPg3hY9MZielh1AeWwb65nBnEdE2",
     "email": "lukejirehcane@gmail.com",
-    "displayName": "Luke Jireh Cane",
+    "displayName": "LUKE CANE",
     "role": "super_admin",
     "status": "active",
     "isActive": true,
-    "photoURL": "",
+    "photoURL": "https://lh3.googleusercontent.com/a/ACg8ocKLeEQL3FArmfpq_q4M5pqbqHx9-jxOxy67CdO2qaY6i97db_Gw=s96-c",
     "authProvider": "google",
     "createdAt": "2026-01-01T00:00:00.000Z",
-    "lastLogin": "2026-09-07T17:39:09.016Z",
-    "lastLoginAt": "2026-09-07T17:39:09.016Z",
-    "updatedAt": "2026-09-07T17:39:09.016Z"
+    "lastLogin": "2026-09-08T12:25:54.981Z",
+    "lastLoginAt": "2026-09-08T12:25:54.981Z",
+    "updatedAt": "2026-09-08T12:25:54.981Z"
   },
   {
     "uid": "admin_church_secretary",

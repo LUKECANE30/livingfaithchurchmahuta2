@@ -72,16 +72,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentView, onNavigate }) => 
       id: 'administrators',
       label: 'Administrators',
       icon: ShieldCheck,
-      badge: isSuperAdmin ? 'Super' : null,
-      badgeColor: 'bg-red-600 text-white font-bold',
-      superAdminOnly: true
+      badge: isSuperAdmin ? 'Super' : 'Roster',
+      badgeColor: isSuperAdmin ? 'bg-red-600 text-white font-bold' : 'bg-slate-100 text-slate-700 font-bold border border-slate-200',
+      superAdminOnly: false
     },
     {
       id: 'settings',
       label: 'Church Settings',
       icon: Settings,
-      badge: null,
-      superAdminOnly: true
+      badge: isSuperAdmin ? null : 'View',
+      badgeColor: 'bg-slate-100 text-slate-600 text-[10px] font-bold border border-slate-200',
+      superAdminOnly: false
     },
     {
       id: 'audit_logs',

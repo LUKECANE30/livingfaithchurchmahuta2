@@ -92,6 +92,8 @@ export const getChurchSettings = async (): Promise<ChurchSettings> => {
       parsed.primaryColor = "#000000";
       parsed.secondaryColor = "#dc2626";
       cachedSettings = { ...DEFAULT_CHURCH_SETTINGS, ...parsed };
+      // Return cached settings immediately for instant performance
+      return cachedSettings;
     } catch {
       // ignore
     }

@@ -28,6 +28,7 @@ import {
   Printer,
   Archive,
   RefreshCw,
+  Sparkles,
   Home
 } from 'lucide-react';
 
@@ -53,6 +54,7 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
     allDepartments,
     allUnits,
     checkAndUpdateDatabase,
+    runDeduplication,
     lastDatabaseSyncTime,
     isCheckingDatabase
   } = useChurch();
@@ -66,6 +68,7 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(10);
   const [isImporting, setIsImporting] = useState<boolean>(false);
+  const [isDeduplicating, setIsDeduplicating] = useState<boolean>(false);
 
   // Deletion Modal state
   const [deleteTarget, setDeleteTarget] = useState<Member | null>(null);
@@ -144,6 +147,26 @@ export const MemberList: React.FC<MemberListProps> = ({ onNavigate }) => {
             <RefreshCw className={`w-4 h-4 text-emerald-600 ${isCheckingDatabase ? 'animate-spin' : ''}`} />
             <span>{isCheckingDatabase ? 'Checking Database...' : 'Check Database'}</span>
           </button>
+
+          {isSuperAdmin && (
+            <button
+              id="members-deduplicate-btn"
+              onClick={async () => {
+                setIsDeduplicating(true);
+                try {
+                  await runDeduplication();
+                } finally {
+                  setIsDeduplicating(false);
+                }
+              }}
+              disabled={isDeduplicating || isCheckingDatabase}
+              className="bg-purple-50 border border-purple-200 hover:bg-purple-100 text-purple-800 font-bold px-3.5 py-2 rounded-xl text-xs sm:text-sm flex items-center gap-2 shadow-xs transition-colors disabled:opacity-60"
+              title="Audit membership list and remove any duplicated registrations"
+            >
+              <Sparkles className={`w-4 h-4 text-purple-600 ${isDeduplicating ? 'animate-spin' : ''}`} />
+              <span>{isDeduplicating ? 'Deduplicating...' : 'Deduplicate'}</span>
+            </button>
+          )}
 
           <button
             id="members-sync-responses-btn"
