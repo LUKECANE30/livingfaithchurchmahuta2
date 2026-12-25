@@ -1,7 +1,8 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { getAuthHeaders, getSessionToken } from '../lib/authSession';
 import { ChurchSettings } from '../types';
-import { addToSyncQueue, isEffectiveOnline } from './offlineSyncService';
+import { addToSyncQueue, isEffectiveOnline, removeSyncItemsByDocId } from './offlineSyncService';
 
 export const DEFAULT_DEPARTMENTS = [
   "Media / Technical Crew",
@@ -65,38 +66,78 @@ export const DEFAULT_CHURCH_SETTINGS: ChurchSettings = {
 const SETTINGS_DOC_ID = 'global';
 const LOCAL_SETTINGS_KEY = 'church_settings_cache';
 
+const normalizeSettings = (data: Partial<ChurchSettings>): ChurchSettings => {
+  let departments = data.departments;
+  if (
+    !departments ||
+    departments.length === 0 ||
+    departments.includes("choir") ||
+    departments.includes("Choir / Worship Team") ||
+    departments.includes("Men Fellowship (Mighty Men)") ||
+    !departments.includes("Media / Technical Crew")
+  ) {
+    departments = DEFAULT_DEPARTMENTS;
+  }
+  let units = data.units;
+  if (!units || units.length === 0 || units.includes("Main Sanctuary - Zone A") || units.includes("WSF Cell 1 (Winners Satellite Fellowship)")) {
+    units = DEFAULT_WSF_UNITS;
+  }
+  let churchName = data.churchName;
+  if (!churchName || churchName.includes("Graceland")) {
+    churchName = "LIVING FAITH CHURCH MAHUTA, KADUNA";
+  }
+  let memberIdPrefix = data.memberIdPrefix;
+  if (!memberIdPrefix || memberIdPrefix === "GGC") {
+    memberIdPrefix = "LFCM";
+  }
+  return {
+    ...DEFAULT_CHURCH_SETTINGS,
+    ...data,
+    churchName,
+    memberIdPrefix,
+    departments,
+    units,
+    primaryColor: "#000000",
+    secondaryColor: "#dc2626"
+  };
+};
+
 export const getChurchSettings = async (): Promise<ChurchSettings> => {
   let cachedSettings: ChurchSettings | null = null;
   const cached = localStorage.getItem(LOCAL_SETTINGS_KEY);
   if (cached) {
     try {
-      const parsed = JSON.parse(cached);
-      if (
-        !parsed.departments ||
-        parsed.departments.includes("choir") ||
-        parsed.departments.includes("Choir / Worship Team") ||
-        parsed.departments.includes("Men Fellowship (Mighty Men)") ||
-        !parsed.departments.includes("Media / Technical Crew")
-      ) {
-        parsed.departments = DEFAULT_DEPARTMENTS;
-      }
-      if (!parsed.units || parsed.units.includes("Main Sanctuary - Zone A") || parsed.units.includes("WSF Cell 1 (Winners Satellite Fellowship)")) {
-        parsed.units = DEFAULT_WSF_UNITS;
-      }
-      if (!parsed.churchName || parsed.churchName.includes("Graceland")) {
-        parsed.churchName = "LIVING FAITH CHURCH MAHUTA, KADUNA";
-      }
-      if (!parsed.memberIdPrefix || parsed.memberIdPrefix === "GGC") {
-        parsed.memberIdPrefix = "LFCM";
-      }
-      parsed.primaryColor = "#000000";
-      parsed.secondaryColor = "#dc2626";
-      cachedSettings = { ...DEFAULT_CHURCH_SETTINGS, ...parsed };
-      // Return cached settings immediately for instant performance
-      return cachedSettings;
+      cachedSettings = normalizeSettings(JSON.parse(cached));
     } catch {
       // ignore
     }
+  }
+
+  // 1. Fetch authoritative shared settings from Central Server API when authenticated
+  if (getSessionToken() && isEffectiveOnline()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const res = await fetch('/api/settings', {
+        headers: getAuthHeaders(),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && data.settings) {
+          const merged = normalizeSettings(data.settings);
+          localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(merged));
+          return merged;
+        }
+      }
+    } catch {
+      // fallback to cache or Firestore
+    }
+  }
+
+  if (cachedSettings) {
+    return cachedSettings;
   }
 
   try {
@@ -163,13 +204,43 @@ export const updateChurchSettings = async (settings: Partial<ChurchSettings>): P
     ...settings,
   };
 
-  // 1. Save to local device storage first
-  localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(updated));
+  // 1. Save to central server API first when online & authenticated
+  if (isEffectiveOnline() && getSessionToken()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(updated),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      if (res.status === 403) {
+        throw new Error('Only a Super Administrator can update church settings.');
+      }
+      if (res.ok) {
+        const data = await res.json();
+        const serverSettings = data?.settings ? normalizeSettings(data.settings) : updated;
+        localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(serverSettings));
+        removeSyncItemsByDocId(SETTINGS_DOC_ID, 'churchSettings');
+        const docRef = doc(db, 'churchSettings', SETTINGS_DOC_ID);
+        setDoc(docRef, serverSettings, { merge: true }).catch(() => {});
+        return serverSettings;
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('Super Administrator')) {
+        throw error;
+      }
+      console.warn("Central server settings update note:", error);
+    }
+  }
 
-  // 2. Add to offline sync queue
+  // 2. Save to local device storage and queue for offline sync
+  localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(updated));
   addToSyncQueue('UPDATE_SETTINGS', 'churchSettings', SETTINGS_DOC_ID, updated, 'Updated church configurations & parameters');
 
-  // 3. If online, attempt direct write
+  // 3. If online, attempt direct Firestore write
   if (isEffectiveOnline()) {
     try {
       const docRef = doc(db, 'churchSettings', SETTINGS_DOC_ID);

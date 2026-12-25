@@ -22,8 +22,9 @@ import {
   getPendingSyncQueue, 
   isEffectiveOnline, 
   processSyncQueue,
-  removeFromSyncQueue
+  removeSyncItemsByDocId
 } from './offlineSyncService';
+import { getAuthHeaders, getSessionToken } from '../lib/authSession';
 
 const MEMBERS_COLLECTION = 'members';
 const LOCAL_MEMBERS_KEY = 'church_members_cache';
@@ -65,12 +66,18 @@ export const sanitizeMember = (data: Partial<Member>): Member => {
     deletedBy: data.deletedBy || null,
     createdAt: data.createdAt || new Date().toISOString(),
     updatedAt: data.updatedAt || new Date().toISOString(),
-    createdBy: data.createdBy || 'Administrator',
-    updatedBy: data.updatedBy || 'Administrator'
+    createdBy: data.createdBy || data.registeredBy || 'Administrator',
+    registeredBy: data.registeredBy || data.createdBy || 'Administrator',
+    createdByUid: data.createdByUid || undefined,
+    createdByEmail: data.createdByEmail || undefined,
+    updatedBy: data.updatedBy || 'Administrator',
+    updatedByUid: data.updatedByUid || undefined,
+    updatedByEmail: data.updatedByEmail || undefined
   };
 };
 
-// Initial starter & imported responses from church registration form
+// Deterministic baseline timestamp prevents fresh sessions from falsely appearing newer than real server updates
+const SEED_BASELINE_MS = Date.parse('2025-01-01T00:00:00.000Z');
 export const SEED_MEMBERS: Member[] = IMPORTED_RESPONSES.map((item, idx) => ({
   id: item.memberId,
   memberId: item.memberId,
@@ -94,9 +101,10 @@ export const SEED_MEMBERS: Member[] = IMPORTED_RESPONSES.map((item, idx) => ({
   isDeleted: false,
   deletedAt: null,
   deletedBy: null,
-  createdAt: new Date(Date.now() - (IMPORTED_RESPONSES.length - idx) * 86400000).toISOString(),
-  updatedAt: new Date().toISOString(),
+  createdAt: new Date(SEED_BASELINE_MS + idx * 1000).toISOString(),
+  updatedAt: new Date(SEED_BASELINE_MS + idx * 1000).toISOString(),
   createdBy: 'Spreadsheet Import',
+  registeredBy: 'Spreadsheet Import',
   updatedBy: 'Spreadsheet Import'
 }));
 
@@ -155,23 +163,13 @@ export const getCachedMembers = (): Member[] => {
     if (raw) {
       let parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        // Automatic one-time reset of previously auto-assigned WSF units
+        // Automatic one-time reset of previously auto-assigned WSF units (local cache only; avoid background writes on read)
         if (!hasReset) {
           parsed = parsed.map((m: Partial<Member>) => ({
             ...m,
             unit: '' // Cleared so members and Super Admin can assign manually
           }));
           localStorage.setItem(WSF_RESET_MIGRATION_KEY, 'true');
-
-          // Asynchronously clear in Firestore in background without blocking
-          setTimeout(() => {
-            parsed.forEach((m: Member) => {
-              if (m.id) {
-                const docRef = doc(db, MEMBERS_COLLECTION, m.id);
-                setDoc(docRef, { unit: '', updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-              }
-            });
-          }, 500);
         }
 
         // Automatic purge of removed duplicate IDs
@@ -182,15 +180,6 @@ export const getCachedMembers = (): Member[] => {
 
         if (!hasDedup) {
           localStorage.setItem(DEDUPLICATION_MIGRATION_KEY, 'true');
-          // Asynchronously delete duplicate documents from Firestore if present
-          setTimeout(() => {
-            KNOWN_REMOVED_DUPLICATE_IDS.forEach((dupId) => {
-              try {
-                const docRef = doc(db, MEMBERS_COLLECTION, dupId);
-                deleteDoc(docRef).catch(() => {});
-              } catch {}
-            });
-          }, 600);
         }
 
         const map = new Map<string, Member>();
@@ -279,21 +268,23 @@ export const subscribeToMembers = (
   const initial = getCachedMembers();
   callback(initial);
 
-  // 2. Immediately trigger an initial active sync with the central server database
-  // to fetch any members registered by other administrators right away
-  fetchAllMembersFromDatabase().then((res) => {
+  // 2. Immediately trigger a read-only active fetch from the central shared server database
+  // to display all members registered by every administrator right away
+  fetchAllMembersFromDatabase(false).then((res) => {
     if (res.members && res.members.length > 0) {
       callback(res.members);
     }
   }).catch(() => {});
 
-  // 3. Connect to live Central Server SSE stream for instant real-time multi-admin sync
+  // 3. Connect to live Central Server SSE stream (authenticated) for instant real-time multi-admin sync
   let eventSource: EventSource | null = null;
   try {
-    if (typeof window !== 'undefined' && 'EventSource' in window) {
-      eventSource = new EventSource('/api/members/events');
+    const token = getSessionToken();
+    if (typeof window !== 'undefined' && 'EventSource' in window && token) {
+      eventSource = new EventSource(`/api/members/events?token=${encodeURIComponent(token)}`);
       eventSource.addEventListener('members_updated', () => {
-        fetchAllMembersFromDatabase().then((res) => {
+        // Read-only fetch avoids echo-writing stale local caches back to the server
+        fetchAllMembersFromDatabase(false).then((res) => {
           if (res.members && res.members.length > 0) {
             callback(res.members);
           }
@@ -353,11 +344,7 @@ export const subscribeToMembers = (
               map.set(key, m);
             } else {
               const existing = map.get(key)!;
-              const snapTime = new Date(m.updatedAt || m.createdAt || 0).getTime();
-              const existTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-              if (snapTime >= existTime) {
-                map.set(key, { ...existing, ...m });
-              }
+              map.set(key, mergeMemberRecords(existing, m));
             }
           }
           const merged = Array.from(map.values()).filter(
@@ -433,84 +420,133 @@ export const seedInitialMembers = async (): Promise<void> => {
   }
 };
 
+const isGenericCreatorLabel = (val?: string): boolean => {
+  if (!val) return true;
+  const norm = val.toLowerCase().trim();
+  return norm === '' || norm === 'administrator' || norm === 'admin' || norm === 'unknown';
+};
+
+const mergeMemberRecords = (base: Member, incoming: Member): Member => {
+  const baseTime = new Date(base.updatedAt || base.createdAt || 0).getTime();
+  const incTime = new Date(incoming.updatedAt || incoming.createdAt || 0).getTime();
+  const newer = incTime > baseTime ? incoming : base;
+  const older = incTime > baseTime ? base : incoming;
+
+  const preservedCreatedBy = !isGenericCreatorLabel(older.createdBy)
+    ? older.createdBy
+    : (newer.createdBy || older.createdBy || 'Administrator');
+  const preservedRegisteredBy = older.registeredBy || newer.registeredBy || preservedCreatedBy;
+
+  return sanitizeMember({
+    ...older,
+    ...newer,
+    id: base.id || incoming.id,
+    memberId: base.memberId || incoming.memberId,
+    createdAt: older.createdAt || newer.createdAt,
+    createdBy: preservedCreatedBy,
+    registeredBy: preservedRegisteredBy,
+    createdByUid: older.createdByUid || newer.createdByUid,
+    createdByEmail: older.createdByEmail || newer.createdByEmail
+  });
+};
+
 // Actively query and reconcile all registered members across all administrators
 export const fetchAllMembersFromDatabase = async (
-  forceSync = false
+  forcePushLocal = false
 ): Promise<{ members: Member[]; totalCount: number; source: 'database' | 'firestore' | 'cache'; newOrUpdatedCount: number }> => {
-  let combinedMembers: Member[] = [];
+  const mergedMap = new Map<string, Member>();
   let source: 'database' | 'firestore' | 'cache' = 'cache';
   let newOrUpdatedCount = 0;
 
-  // 1. Reconcile with Central Church Database Server (Shared across all admins)
-  try {
-    const cached = getCachedMembers();
-    // Send cached records to the central server so any member registered on this admin's device is saved
-    const syncRes = await fetch('/api/members/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ members: cached })
-    });
+  const pendingQueue = getPendingSyncQueue().filter((q) => q.collectionName === 'members');
 
-    if (syncRes.ok) {
-      const syncData = await syncRes.json();
-      if (syncData.success && Array.isArray(syncData.members)) {
-        combinedMembers = syncData.members
-          .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes((m.memberId || m.id || '').toUpperCase()))
-          .map(sanitizeMember);
-        source = 'database';
-        newOrUpdatedCount = syncData.newOrUpdated || 0;
-      }
-    } else {
-      // Fallback to GET /api/members
-      const getRes = await fetch('/api/members');
-      if (getRes.ok) {
-        const getData = await getRes.json();
-        if (getData.success && Array.isArray(getData.members)) {
-          combinedMembers = getData.members
-            .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes((m.memberId || m.id || '').toUpperCase()))
-            .map(sanitizeMember);
-          source = 'database';
+  // 1. Query Central Church Database Server (Shared across all admins)
+  if (getSessionToken()) {
+    try {
+      // Only push local records during explicit manual sync when there are queued offline mutations
+      if (forcePushLocal && pendingQueue.length > 0) {
+        const cached = getCachedMembers();
+        const syncRes = await fetch('/api/members/sync', {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ members: cached })
+        });
+        if (syncRes.ok) {
+          const syncData = await syncRes.json();
+          if (syncData.success && Array.isArray(syncData.members)) {
+            for (const raw of syncData.members) {
+              const sanitized = sanitizeMember(raw);
+              const key = sanitized.memberId.toUpperCase();
+              if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
+                mergedMap.set(key, sanitized);
+              }
+            }
+            source = 'database';
+            newOrUpdatedCount += syncData.newOrUpdated || 0;
+          }
+        }
+      } else {
+        // Read-only authoritative GET prevents stale local caches from overwriting server edits
+        const getRes = await fetch('/api/members', {
+          headers: getAuthHeaders()
+        });
+        if (getRes.ok) {
+          const getData = await getRes.json();
+          if (getData.success && Array.isArray(getData.members)) {
+            for (const raw of getData.members) {
+              const sanitized = sanitizeMember(raw);
+              const key = sanitized.memberId.toUpperCase();
+              if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
+                mergedMap.set(key, sanitized);
+              }
+            }
+            source = 'database';
+          }
         }
       }
+    } catch (err) {
+      console.warn("Central server database query note:", err);
     }
-  } catch (err) {
-    console.warn("Central server database query note:", err);
   }
 
-  // 2. Also check Cloud Firestore if online & available and central server returned no records
-  if (combinedMembers.length === 0) {
+  // 2. Also query and merge Cloud Firestore records when reachable (never skip when server has data)
+  if (isEffectiveOnline()) {
     try {
       const membersRef = collection(db, MEMBERS_COLLECTION);
       const snap = await Promise.race([
         getDocs(membersRef),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
       ]);
 
       if (snap && !snap.empty) {
-        const dbMembers: Member[] = [];
         snap.forEach((docSnap) => {
           const data = docSnap.data() as Partial<Member>;
-          dbMembers.push(sanitizeMember({ ...data, id: docSnap.id, memberId: data.memberId || docSnap.id }));
-        });
+          const firestoreMember = sanitizeMember({ ...data, id: docSnap.id, memberId: data.memberId || docSnap.id });
+          const key = firestoreMember.memberId.toUpperCase();
+          if (KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) return;
 
-        const existingIds = new Set(combinedMembers.map((m) => (m.memberId || m.id || '').toUpperCase()));
-        for (const m of dbMembers) {
-          const key = (m.memberId || m.id || '').toUpperCase();
-          if (!KNOWN_REMOVED_DUPLICATE_IDS.includes(key) && !existingIds.has(key)) {
-            combinedMembers.push(m);
-            existingIds.add(key);
+          if (!mergedMap.has(key)) {
+            mergedMap.set(key, firestoreMember);
             newOrUpdatedCount++;
+            if (source === 'cache') source = 'firestore';
+          } else {
+            const current = mergedMap.get(key)!;
+            const merged = mergeMemberRecords(current, firestoreMember);
+            if (merged.updatedAt !== current.updatedAt) {
+              mergedMap.set(key, merged);
+              newOrUpdatedCount++;
+            }
           }
-        }
-        source = 'firestore';
+        });
       }
     } catch {
-      // Cloud Firestore notice handled gracefully
+      // Cloud Firestore notice handled gracefully when central server is active
     }
   }
 
-  // 3. If combined members found, merge with local pending changes and update cache
-  if (combinedMembers.length > 0) {
+  // 3. If records were retrieved from the shared server/Firestore, overlay pending offline changes & cache
+  if (mergedMap.size > 0) {
+    const combinedMembers = Array.from(mergedMap.values());
     const finalWithPending = overlayPendingOfflineChanges(combinedMembers);
     setCachedMembers(finalWithPending);
     return {
@@ -597,25 +633,52 @@ export const startPeriodicMemberSync = (
   };
 };
 
-// Generate next unique Member ID atomically
+// Generate next unique Member ID from the shared server database to prevent multi-admin ID collisions
 export const generateNextMemberId = async (): Promise<string> => {
+  // 1. Query central server atomic ID allocator first when authenticated & online
+  if (getSessionToken() && isEffectiveOnline()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const res = await fetch('/api/members/next-id', {
+        headers: getAuthHeaders(),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && data.nextMemberId) {
+          return String(data.nextMemberId);
+        }
+      }
+    } catch {
+      // fallback to local max sequence
+    }
+  }
+
+  // 2. Fallback: compute max sequence across cached records
   try {
     const settings = await getChurchSettings();
     const prefix = (settings.memberIdPrefix || 'LFCM').trim().toUpperCase();
-    let currentSeq = settings.nextSequenceNumber || 1;
-
-    // Check existing members to avoid duplicate collision
     const existing = getCachedMembers();
     const existingIds = new Set(existing.map((m) => m.memberId.toUpperCase()));
 
-    while (existingIds.has(`${prefix}-${String(currentSeq).padStart(6, '0')}`)) {
+    let maxSeq = 0;
+    for (const m of existing) {
+      const match = (m.memberId || m.id || '').match(/(\d+)$/);
+      const seq = match ? parseInt(match[1], 10) || 0 : 0;
+      if (seq > maxSeq) maxSeq = seq;
+    }
+
+    let currentSeq = Math.max(settings.nextSequenceNumber || 1, maxSeq + 1);
+    while (
+      existingIds.has(`${prefix}-${String(currentSeq).padStart(6, '0')}`) ||
+      KNOWN_REMOVED_DUPLICATE_IDS.includes(`${prefix}-${String(currentSeq).padStart(6, '0')}`)
+    ) {
       currentSeq++;
     }
 
-    const nextId = `${prefix}-${String(currentSeq).padStart(6, '0')}`;
-    // Increment sequence in settings asynchronously in background
-    updateChurchSettings({ nextSequenceNumber: currentSeq + 1 }).catch(() => {});
-    return nextId;
+    return `${prefix}-${String(currentSeq).padStart(6, '0')}`;
   } catch (error) {
     console.warn("Fallback sequence generation:", error);
     const existing = getCachedMembers();
@@ -718,25 +781,33 @@ export const deleteMemberPhoto = async (photoPath?: string): Promise<void> => {
   }
 };
 
-// Create a new member with immediate local update and guaranteed Firestore real-time sync across all Administrator profiles
+// Create a new member with immediate local update, atomic server ID assignment, and real-time sync across all Administrator profiles
 export const createMember = async (
   memberData: Omit<Member, 'id' | 'createdAt' | 'updatedAt' | 'isDeleted'>,
   adminUid: string,
-  adminName: string
+  adminName: string,
+  adminEmail?: string
 ): Promise<Member> => {
   const docId = memberData.memberId || `LFCM-${String(Date.now()).slice(-6)}`;
+  const resolvedName = adminName || adminEmail || adminUid || 'Administrator';
+  const now = new Date().toISOString();
 
-  const newMember: Member = sanitizeMember({
+  let newMember: Member = sanitizeMember({
     ...memberData,
     id: docId,
     memberId: docId,
     isDeleted: false,
     deletedAt: null,
     deletedBy: null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    createdBy: adminName || adminUid || 'Administrator',
-    updatedBy: adminName || adminUid || 'Administrator'
+    createdAt: now,
+    updatedAt: now,
+    createdBy: resolvedName,
+    registeredBy: resolvedName,
+    createdByUid: adminUid || undefined,
+    createdByEmail: adminEmail ? adminEmail.toLowerCase() : undefined,
+    updatedBy: resolvedName,
+    updatedByUid: adminUid || undefined,
+    updatedByEmail: adminEmail ? adminEmail.toLowerCase() : undefined
   });
 
   // 1. Update local cache immediately for instant UI feedback (Local store first)
@@ -746,13 +817,9 @@ export const createMember = async (
     (m.id || '').toUpperCase().trim() !== normalizedId && 
     (m.memberId || '').toUpperCase().trim() !== normalizedId
   );
-  const updatedCache = [newMember, ...filtered];
-  setCachedMembers(updatedCache);
+  setCachedMembers([newMember, ...filtered]);
 
-  // 2. Broadcast to concurrent tabs/windows
-  notifyMemberUpdate('CREATED', newMember);
-
-  // 3. Add to offline sync queue (guarantees persistence and sync upon reconnection)
+  // 2. Add to offline sync queue (guarantees persistence and sync upon reconnection)
   addToSyncQueue(
     'CREATE_MEMBER',
     'members',
@@ -761,23 +828,40 @@ export const createMember = async (
     `Registered new member: ${newMember.fullName} (${newMember.memberId})`
   );
 
-  // 4. Send directly to Central Server API with timeout
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3000);
-    const apiRes = await fetch('/api/members', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...newMember, adminName: adminName || adminUid }),
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
-    if (apiRes.ok) {
-      removeFromSyncQueue(newMember.id);
+  // 3. Send directly to Central Server API with auth headers & timeout
+  if (getSessionToken()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      const apiRes = await fetch('/api/members', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...newMember, adminName: resolvedName }),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      if (apiRes.ok) {
+        const resData = await apiRes.json();
+        removeSyncItemsByDocId(docId, 'members');
+        if (resData?.member) {
+          const savedFromServer = sanitizeMember(resData.member);
+          // Reconcile if server assigned a collision-free memberId
+          const latestCached = getCachedMembers().filter(
+            (m) =>
+              m.memberId.toUpperCase() !== docId.toUpperCase() &&
+              m.memberId.toUpperCase() !== savedFromServer.memberId.toUpperCase()
+          );
+          setCachedMembers([savedFromServer, ...latestCached]);
+          newMember = savedFromServer;
+        }
+      }
+    } catch (err) {
+      console.warn("Central server member registration write note:", err);
     }
-  } catch (err) {
-    console.warn("Central server member registration write note:", err);
   }
+
+  // 4. Broadcast to concurrent tabs/windows
+  notifyMemberUpdate('CREATED', newMember);
 
   // 5. If online, attempt direct background sync with Cloud Firestore
   if (isEffectiveOnline()) {
@@ -791,22 +875,23 @@ export const createMember = async (
   logAuditEvent(
     'MEMBER_CREATED',
     adminUid,
-    adminName,
+    resolvedName,
     'member',
     `Registered new church member: ${newMember.fullName} (${newMember.memberId})`,
     newMember.memberId,
-    { department: newMember.department, unit: newMember.unit, registeredBy: adminName }
+    { department: newMember.department, unit: newMember.unit, registeredBy: resolvedName }
   ).catch(() => {});
 
   return newMember;
 };
 
-// Update an existing member with immediate local update and guaranteed Firestore sync across all Administrator profiles
+// Update an existing member while strictly preserving original creator/registration accountability fields
 export const updateMember = async (
   memberId: string,
   updates: Partial<Member>,
   adminUid: string,
-  adminName: string
+  adminName: string,
+  adminEmail?: string
 ): Promise<Member> => {
   const cached = getCachedMembers();
   const normalizedTarget = (memberId || '').toUpperCase().trim();
@@ -814,17 +899,28 @@ export const updateMember = async (
     (m.memberId && m.memberId.toUpperCase().trim() === normalizedTarget) || 
     (m.id && m.id.toUpperCase().trim() === normalizedTarget)
   );
+  const resolvedName = adminName || adminEmail || adminUid || 'Administrator';
+
+  const preservedCreatedBy = existing?.createdBy || updates.createdBy || resolvedName;
+  const preservedRegisteredBy = existing?.registeredBy || preservedCreatedBy;
 
   const merged: Partial<Member> = {
     ...(existing || {}),
     ...updates,
     id: existing?.id || memberId,
     memberId: existing?.memberId || memberId,
+    createdAt: existing?.createdAt || updates.createdAt || new Date().toISOString(),
+    createdBy: preservedCreatedBy,
+    registeredBy: preservedRegisteredBy,
+    createdByUid: existing?.createdByUid || updates.createdByUid || undefined,
+    createdByEmail: existing?.createdByEmail || updates.createdByEmail || undefined,
     updatedAt: new Date().toISOString(),
-    updatedBy: adminName || adminUid || 'Administrator'
+    updatedBy: resolvedName,
+    updatedByUid: adminUid || undefined,
+    updatedByEmail: adminEmail ? adminEmail.toLowerCase() : undefined
   };
 
-  const updatedMember: Member = sanitizeMember(merged);
+  let updatedMember: Member = sanitizeMember(merged);
 
   const updatedCache = cached.map((m) =>
     (m.memberId && m.memberId.toUpperCase().trim() === normalizedTarget) ||
@@ -838,9 +934,6 @@ export const updateMember = async (
   }
   setCachedMembers(updatedCache);
 
-  // Broadcast to concurrent tabs/windows
-  notifyMemberUpdate('UPDATED', updatedMember);
-
   // Add to offline sync queue
   addToSyncQueue(
     'UPDATE_MEMBER',
@@ -850,23 +943,36 @@ export const updateMember = async (
     `Updated profile for: ${updatedMember.fullName} (${updatedMember.memberId})`
   );
 
-  // Send directly to Central Server API with timeout
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3000);
-    const apiRes = await fetch(`/api/members/${encodeURIComponent(updatedMember.memberId)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...updatedMember, adminName: adminName || adminUid }),
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
-    if (apiRes.ok) {
-      removeFromSyncQueue(updatedMember.id);
+  // Send directly to Central Server API with auth headers & timeout
+  if (getSessionToken()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      const apiRes = await fetch(`/api/members/${encodeURIComponent(updatedMember.memberId)}`, {
+        method: 'PUT',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ...updatedMember, adminName: resolvedName }),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      if (apiRes.ok) {
+        const resData = await apiRes.json();
+        removeSyncItemsByDocId(updatedMember.id, 'members');
+        if (resData?.member) {
+          updatedMember = sanitizeMember(resData.member);
+          const refreshedCache = getCachedMembers().map((m) =>
+            (m.memberId || m.id).toUpperCase().trim() === normalizedTarget ? updatedMember : m
+          );
+          setCachedMembers(refreshedCache);
+        }
+      }
+    } catch (err) {
+      console.warn("Central server member update note:", err);
     }
-  } catch (err) {
-    console.warn("Central server member update note:", err);
   }
+
+  // Broadcast to concurrent tabs/windows
+  notifyMemberUpdate('UPDATED', updatedMember);
 
   // If online, perform direct write
   if (isEffectiveOnline()) {
@@ -879,7 +985,7 @@ export const updateMember = async (
   logAuditEvent(
     'MEMBER_UPDATED',
     adminUid,
-    adminName,
+    resolvedName,
     'member',
     `Updated profile for member: ${updatedMember.fullName} (${updatedMember.memberId})`,
     updatedMember.memberId,
@@ -889,23 +995,27 @@ export const updateMember = async (
   return updatedMember;
 };
 
-// Soft delete member with instant Firestore propagation
+// Soft delete member with instant propagation
 export const softDeleteMember = async (
   memberId: string,
   adminUid: string,
-  adminName: string
+  adminName: string,
+  adminEmail?: string
 ): Promise<void> => {
   const cached = getCachedMembers();
   const member = cached.find((m) => m.memberId === memberId || m.id === memberId);
   const now = new Date().toISOString();
+  const resolvedName = adminName || adminEmail || adminUid;
 
   const softDeleted: Member = sanitizeMember({
     ...(member || { memberId, id: memberId, fullName: 'Church Member', phoneNumber: '0000000000', dateOfBirth: '2000-01-01' }),
     isDeleted: true,
     deletedAt: now,
-    deletedBy: adminName || adminUid,
+    deletedBy: resolvedName,
     updatedAt: now,
-    updatedBy: adminName || adminUid
+    updatedBy: resolvedName,
+    updatedByUid: adminUid || undefined,
+    updatedByEmail: adminEmail ? adminEmail.toLowerCase() : undefined
   });
 
   const updatedCache = cached.map((m) =>
@@ -914,7 +1024,6 @@ export const softDeleteMember = async (
   setCachedMembers(updatedCache);
   notifyMemberUpdate('DELETED', softDeleted);
 
-  // Add to offline sync queue
   addToSyncQueue(
     'DELETE_MEMBER',
     'members',
@@ -923,18 +1032,19 @@ export const softDeleteMember = async (
     `Soft-deleted member: ${softDeleted.fullName} (${softDeleted.memberId})`
   );
 
-  // Send directly to Central Server API
-  try {
-    const apiRes = await fetch(`/api/members/${encodeURIComponent(softDeleted.memberId)}`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ adminName: adminName || adminUid })
-    });
-    if (apiRes.ok) {
-      removeFromSyncQueue(softDeleted.id);
+  if (getSessionToken()) {
+    try {
+      const apiRes = await fetch(`/api/members/${encodeURIComponent(softDeleted.memberId)}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ adminName: resolvedName })
+      });
+      if (apiRes.ok) {
+        removeSyncItemsByDocId(softDeleted.id, 'members');
+      }
+    } catch (err) {
+      console.warn("Central server member delete note:", err);
     }
-  } catch (err) {
-    console.warn("Central server member delete note:", err);
   }
 
   if (isEffectiveOnline()) {
@@ -942,25 +1052,27 @@ export const softDeleteMember = async (
     setDoc(docRef, softDeleted, { merge: true }).catch(() => {});
   }
 
-  await logAuditEvent(
+  logAuditEvent(
     'MEMBER_DELETED',
     adminUid,
-    adminName,
+    resolvedName,
     'member',
     `Soft-deleted member record: ${softDeleted.fullName} (${softDeleted.memberId})`,
     softDeleted.memberId
-  );
+  ).catch(() => {});
 };
 
-// Restore soft-deleted member with instant Firestore propagation
+// Restore soft-deleted member with instant propagation
 export const restoreMember = async (
   memberId: string,
   adminUid: string,
-  adminName: string
+  adminName: string,
+  adminEmail?: string
 ): Promise<void> => {
   const cached = getCachedMembers();
   const member = cached.find((m) => m.memberId === memberId || m.id === memberId);
   const now = new Date().toISOString();
+  const resolvedName = adminName || adminEmail || adminUid;
 
   const restored: Member = sanitizeMember({
     ...(member || { memberId, id: memberId, fullName: 'Church Member', phoneNumber: '0000000000', dateOfBirth: '2000-01-01' }),
@@ -968,7 +1080,9 @@ export const restoreMember = async (
     deletedAt: null,
     deletedBy: null,
     updatedAt: now,
-    updatedBy: adminName || adminUid
+    updatedBy: resolvedName,
+    updatedByUid: adminUid || undefined,
+    updatedByEmail: adminEmail ? adminEmail.toLowerCase() : undefined
   });
 
   const updatedCache = cached.map((m) =>
@@ -977,7 +1091,6 @@ export const restoreMember = async (
   setCachedMembers(updatedCache);
   notifyMemberUpdate('UPDATED', restored);
 
-  // Add to offline sync queue
   addToSyncQueue(
     'RESTORE_MEMBER',
     'members',
@@ -986,31 +1099,32 @@ export const restoreMember = async (
     `Restored member record: ${restored.fullName} (${restored.memberId})`
   );
 
-  // Send directly to Central Server API
-  try {
-    const apiRes = await fetch('/api/members', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...restored, adminName: adminName || adminUid })
-    });
-    if (apiRes.ok) {
-      removeFromSyncQueue(restored.id);
-    }
-  } catch {}
+  if (getSessionToken()) {
+    try {
+      const apiRes = await fetch(`/api/members/${encodeURIComponent(restored.memberId)}`, {
+        method: 'PUT',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ isDeleted: false, deletedAt: null, deletedBy: null, adminName: resolvedName })
+      });
+      if (apiRes.ok) {
+        removeSyncItemsByDocId(restored.id, 'members');
+      }
+    } catch {}
+  }
 
   if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, restored.id);
     setDoc(docRef, restored, { merge: true }).catch(() => {});
   }
 
-  await logAuditEvent(
+  logAuditEvent(
     'MEMBER_RESTORED',
     adminUid,
-    adminName,
+    resolvedName,
     'member',
     `Restored church member record: ${restored.fullName} (${restored.memberId})`,
     restored.memberId
-  );
+  ).catch(() => {});
 };
 
 // Hard delete member (Super Admin only)
@@ -1023,23 +1137,35 @@ export const hardDeleteMember = async (
   const index = cached.findIndex((m) => m.memberId === memberId || m.id === memberId);
   const member = index >= 0 ? cached[index] : null;
 
+  // Enforce Super Admin check on the server first before destroying local record
+  if (getSessionToken()) {
+    const apiRes = await fetch(`/api/members/${encodeURIComponent(memberId)}?permanent=true`, {
+      method: 'DELETE',
+      headers: getAuthHeaders()
+    });
+    if (apiRes.status === 403) {
+      throw new Error('Only a Super Administrator can permanently delete a member record.');
+    }
+    if (apiRes.ok) {
+      removeSyncItemsByDocId(memberId, 'members');
+    }
+  } else {
+    addToSyncQueue(
+      'HARD_DELETE_MEMBER',
+      'members',
+      memberId,
+      null,
+      `Permanently removed member: ${member?.fullName || memberId}`
+    );
+  }
+
   if (member?.photoPath) {
     await deleteMemberPhoto(member.photoPath);
   }
 
-  // Remove from local cache immediately
   const filtered = cached.filter((m) => m.memberId !== memberId && m.id !== memberId);
   setCachedMembers(filtered);
   notifyMemberUpdate('DELETED', member || ({ id: memberId, memberId } as any));
-
-  // Add to offline sync queue
-  addToSyncQueue(
-    'HARD_DELETE_MEMBER',
-    'members',
-    memberId,
-    null,
-    `Permanently removed member: ${member?.fullName || memberId}`
-  );
 
   if (isEffectiveOnline()) {
     const docRef = doc(db, MEMBERS_COLLECTION, memberId);
@@ -1047,14 +1173,14 @@ export const hardDeleteMember = async (
   }
 
   if (member) {
-    await logAuditEvent(
+    logAuditEvent(
       'MEMBER_DELETED',
       adminUid,
       adminName,
       'member',
       `Permanently removed member: ${member.fullName} (${member.memberId})`,
       member.memberId
-    );
+    ).catch(() => {});
   }
 };
 
@@ -1105,7 +1231,7 @@ export const importSpreadsheetResponses = async (adminUid = 'admin', adminName =
   try {
     fetch('/api/members/sync', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ members: mergedMembers, adminName })
     }).catch(() => {});
   } catch {}
@@ -1203,62 +1329,57 @@ export const assignMemberWSF = async (
 };
 
 /**
- * Robust helper to verify if a member was registered by a specific administrator,
- * matching displayName, email, UID, or role-based alias.
+ * Verify if a member was registered by a specific administrator.
+ * Prioritizes exact UID and email matching before exact display name matching
+ * so spreadsheet imports and distinct admins are never double-counted.
  */
 export const isMemberRegisteredByAdmin = (
   member: Member,
   admin: { displayName?: string; email?: string; uid?: string; role?: string } | null | undefined
 ): boolean => {
   if (!admin || !member) return false;
-  const creator = (member.createdBy || '').toLowerCase().trim();
+
+  const admUid = (admin.uid || '').toLowerCase().trim();
+  const admEmail = (admin.email || '').toLowerCase().trim();
+  const admName = (admin.displayName || '').toLowerCase().trim();
+
+  const creatorUid = (member.createdByUid || '').toLowerCase().trim();
+  const creatorEmail = (member.createdByEmail || '').toLowerCase().trim();
+  const creator = (member.registeredBy || member.createdBy || '').toLowerCase().trim();
+
+  // 1. Exact immutable UID match (highest accuracy)
+  if (creatorUid && admUid) {
+    return creatorUid === admUid;
+  }
+
+  // 2. Exact immutable email match
+  if (creatorEmail && admEmail) {
+    return creatorEmail === admEmail;
+  }
+
   if (!creator) return false;
 
-  const admName = (admin.displayName || '').toLowerCase().trim();
-  const admEmail = (admin.email || '').toLowerCase().trim();
-  const admUid = (admin.uid || '').toLowerCase().trim();
+  // 3. Exact match against administrator identity
+  if (admUid && creator === admUid) return true;
+  if (admEmail && creator === admEmail) return true;
+  if (admName && creator === admName) return true;
 
-  // Direct string equality or reciprocal inclusions
-  if (admName && (creator === admName || creator.includes(admName) || admName.includes(creator))) return true;
-  if (admEmail && (creator === admEmail || creator.includes(admEmail) || admEmail.includes(creator))) return true;
-  if (admUid && (creator === admUid || creator.includes(admUid))) return true;
-
-  // Super Admin (Luke Jireh Cane) & Lead Administration:
-  // Baseline database records authored as "Administrator", "admin", or "Spreadsheet Import"
-  // belong to the church registry under the Super Admin / Lead Administration's custody.
-  const isSuperAdmin = admin.role === 'super_admin' || admEmail === 'lukejirehcane@gmail.com' || admName.includes('luke');
-  const isGeneralChurchAdmin = admName.includes('church administrator') || admEmail.includes('admin@');
-
-  if (isSuperAdmin || isGeneralChurchAdmin) {
-    if (
-      creator === 'administrator' ||
-      creator === 'admin' ||
-      creator === 'church admin' ||
-      creator.includes('church administrator') ||
-      creator.includes('super admin') ||
-      creator.includes('luke') ||
-      creator.includes('pastor luke') ||
-      creator.includes('cane') ||
-      creator.includes('spreadsheet') ||
-      creator.includes('import') ||
-      creator.includes('form')
-    ) {
-      return true;
-    }
+  // 4. Legacy baseline imports ("Spreadsheet Import") belong strictly to Super Admin custody (avoid double-counting regular admins)
+  const isSuperAdmin = admin.role === 'super_admin' || admEmail === 'lukejirehcane@gmail.com';
+  if (
+    creator === 'spreadsheet import' ||
+    creator === 'import' ||
+    creator === 'form'
+  ) {
+    return isSuperAdmin;
   }
 
-  // Deaconess Ruth
-  if (admName.includes('ruth') || admEmail.includes('ruth@')) {
-    if (creator.includes('ruth')) {
-      return true;
-    }
-  }
-
-  // Sunday School
-  if (admName.includes('sunday school') || admEmail.includes('childrenchurch@')) {
-    if (creator.includes('sunday school') || creator.includes('children church')) {
-      return true;
-    }
+  // 5. Legacy Luke records authored under slightly different casing/title ("Luke Jireh Cane" vs "LUKE CANE")
+  if (
+    (admEmail === 'lukejirehcane@gmail.com' || admName.includes('luke')) &&
+    (creator.includes('luke') && creator.includes('cane'))
+  ) {
+    return true;
   }
 
   return false;

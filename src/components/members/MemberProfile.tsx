@@ -443,7 +443,10 @@ export const MemberProfile: React.FC<MemberProfileProps> = ({
               <div className="sm:col-span-2">
                 <p className="text-[11px] font-bold text-slate-400 uppercase">Record Registered By</p>
                 <p className="text-sm font-medium text-slate-700 mt-0.5">
-                  {member.createdBy || 'Church Administrator'} on {new Date(member.createdAt).toLocaleDateString()}
+                  {member.registeredBy || member.createdBy || 'Church Administrator'} on {new Date(member.createdAt).toLocaleDateString()}
+                  {member.updatedBy && member.updatedBy !== (member.registeredBy || member.createdBy) && (
+                    <span className="text-slate-500"> · Last updated by {member.updatedBy}</span>
+                  )}
                 </p>
               </div>
             </div>

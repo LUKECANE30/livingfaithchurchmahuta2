@@ -27,6 +27,7 @@ import {
   clearAllPendingQueue
 } from '../services/offlineSyncService';
 import { sanitizeErrorMessage } from '../lib/errorSanitizer';
+import { getAuthHeaders } from '../lib/authSession';
 import { useAuth } from './AuthContext';
 
 export interface ToastMessage {
@@ -133,7 +134,7 @@ const defaultFilters: MemberFilters = {
 const ChurchContext = createContext<ChurchContextType | undefined>(undefined);
 
 export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { adminProfile, user } = useAuth();
+  const { adminProfile, user, isSuperAdmin } = useAuth();
   const [allMembers, setAllMembers] = useState<Member[]>([]);
   const [settings, setSettings] = useState<ChurchSettings>(DEFAULT_CHURCH_SETTINGS);
   const [loading, setLoading] = useState<boolean>(true);
@@ -246,9 +247,16 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const runDeduplication = async (): Promise<{ removedCount: number; remainingCount: number }> => {
+    if (!isSuperAdmin) {
+      showToast('error', 'Only Super Administrators can run database deduplication.');
+      return { removedCount: 0, remainingCount: allMembers.length };
+    }
     setIsCheckingDatabase(true);
     try {
-      const res = await fetch('/api/members/deduplicate', { method: 'POST' });
+      const res = await fetch('/api/members/deduplicate', {
+        method: 'POST',
+        headers: getAuthHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.members)) {
@@ -276,16 +284,18 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   };
 
-  // Load Settings
+  // Load Shared Settings whenever authenticated admin changes
+  const activeAuthKey = adminProfile?.uid || user?.uid || 'anonymous';
   useEffect(() => {
     getChurchSettings().then((s) => setSettings(s));
-  }, []);
+  }, [activeAuthKey]);
 
-  // Subscribe to real-time members and run periodic background synchronization algorithm
+  // Subscribe to real-time shared members and run periodic read-only reconciliation
+  // Re-runs whenever active administrator session changes so SSE & API use the authenticated session token
   useEffect(() => {
     setLoading(true);
 
-    // 1. Initial snapshot listener
+    // 1. Initial snapshot & authenticated SSE listener
     const unsubscribeSnapshot = subscribeToMembers(
       (data) => {
         setAllMembers(data);
@@ -298,7 +308,7 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     );
 
-    // 2. Automated background reconciliation algorithm: regularly checks database every 10s, on window focus, and on reconnect
+    // 2. Automated background reconciliation algorithm (read-only GET every 10s, on window focus, and on reconnect)
     const unsubscribePeriodic = startPeriodicMemberSync((updatedMembers) => {
       setAllMembers(updatedMembers);
       setLastDatabaseSyncTime(new Date());
@@ -309,7 +319,7 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       unsubscribeSnapshot();
       unsubscribePeriodic();
     };
-  }, []);
+  }, [activeAuthKey]);
 
   const activeMembers = useMemo(() => {
     return allMembers.filter((m) => !m.isDeleted);
@@ -696,13 +706,18 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setFilters(defaultFilters);
   };
 
+  const resolveActor = () => ({
+    uid: adminProfile?.uid || user?.uid || 'admin',
+    name: adminProfile?.displayName || user?.displayName || adminProfile?.email || user?.email?.split('@')[0] || 'Administrator',
+    email: adminProfile?.email || user?.email || undefined
+  });
+
   // Actions
   const addNewMember = async (
     data: Omit<Member, 'id' | 'createdAt' | 'updatedAt' | 'isDeleted'>
   ): Promise<Member> => {
-    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
-    const created = await createMember(data, adminUid, adminName);
+    const actor = resolveActor();
+    const created = await createMember(data, actor.uid, actor.name, actor.email);
     
     // Immediately update local state optimistically
     setAllMembers((prev) => {
@@ -725,9 +740,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const editMember = async (memberId: string, updates: Partial<Member>): Promise<Member> => {
-    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
-    const updated = await updateMember(memberId, updates, adminUid, adminName);
+    const actor = resolveActor();
+    const updated = await updateMember(memberId, updates, actor.uid, actor.name, actor.email);
 
     // Immediately update local state optimistically with case normalization
     setAllMembers((prev) => {
@@ -758,14 +772,13 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const removeMember = async (memberId: string): Promise<void> => {
-    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
-    await softDeleteMember(memberId, adminUid, adminName);
+    const actor = resolveActor();
+    await softDeleteMember(memberId, actor.uid, actor.name, actor.email);
 
     setAllMembers((prev) =>
       prev.map((m) =>
         m.id === memberId || m.memberId === memberId
-          ? { ...m, isDeleted: true, deletedAt: new Date().toISOString(), deletedBy: adminName }
+          ? { ...m, isDeleted: true, deletedAt: new Date().toISOString(), deletedBy: actor.name }
           : m
       )
     );
@@ -774,9 +787,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const restoreDeletedMember = async (memberId: string): Promise<void> => {
-    const adminUid = adminProfile?.uid || user?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || user?.displayName || user?.email?.split('@')[0] || 'Administrator';
-    await restoreMember(memberId, adminUid, adminName);
+    const actor = resolveActor();
+    await restoreMember(memberId, actor.uid, actor.name, actor.email);
 
     setAllMembers((prev) =>
       prev.map((m) =>
@@ -790,9 +802,12 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const permanentlyDeleteMember = async (memberId: string): Promise<void> => {
-    const adminUid = adminProfile?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || 'Administrator';
-    await hardDeleteMember(memberId, adminUid, adminName);
+    if (!isSuperAdmin) {
+      showToast('error', 'Only Super Administrators can permanently delete member records.');
+      throw new Error('Only Super Administrators can permanently delete member records.');
+    }
+    const actor = resolveActor();
+    await hardDeleteMember(memberId, actor.uid, actor.name);
 
     setAllMembers((prev) => prev.filter((m) => m.id !== memberId && m.memberId !== memberId));
 
@@ -800,9 +815,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const importSpreadsheetData = async (): Promise<{ importedCount: number; updatedCount: number }> => {
-    const adminUid = adminProfile?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || 'Administrator';
-    const result = await importSpreadsheetResponses(adminUid, adminName);
+    const actor = resolveActor();
+    const result = await importSpreadsheetResponses(actor.uid, actor.name);
     
     // Refresh members from cache
     const latest = getCachedMembers();
@@ -813,9 +827,12 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const resetAllWSFAssignments = async (): Promise<{ count: number }> => {
-    const adminUid = adminProfile?.uid || 'super_admin';
-    const adminName = adminProfile?.displayName || 'Super Admin';
-    const result = await resetAllMembersWSF(adminUid, adminName);
+    if (!isSuperAdmin) {
+      showToast('error', 'Only Super Administrators can reset all WSF assignments.');
+      throw new Error('Only Super Administrators can reset all WSF assignments.');
+    }
+    const actor = resolveActor();
+    const result = await resetAllMembersWSF(actor.uid, actor.name);
     
     // Refresh state from updated cache
     const latest = getCachedMembers();
@@ -826,9 +843,8 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const assignMemberWSFUnit = async (memberId: string, unit: string): Promise<Member> => {
-    const adminUid = adminProfile?.uid || 'admin';
-    const adminName = adminProfile?.displayName || 'Administrator';
-    const updated = await assignMemberWSF(memberId, unit, adminUid, adminName);
+    const actor = resolveActor();
+    const updated = await assignMemberWSF(memberId, unit, actor.uid, actor.name);
 
     setAllMembers((prev) =>
       prev.map((m) => (m.memberId === memberId || m.id === memberId ? updated : m))
@@ -839,6 +855,10 @@ export const ChurchProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const saveSettings = async (updates: Partial<ChurchSettings>): Promise<void> => {
+    if (!isSuperAdmin) {
+      showToast('error', 'Only Super Administrators can update church settings.');
+      throw new Error('Only Super Administrators can update church settings.');
+    }
     const updated = await updateChurchSettings(updates);
     setSettings(updated);
     showToast('success', 'Church administration settings updated.');

@@ -8,6 +8,7 @@ import {
   disableNetwork
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { getAuthHeaders } from '../lib/authSession';
 import { sanitizeErrorMessage } from '../lib/errorSanitizer';
 import { SyncQueueItem, SyncAction, OfflineSyncStatus } from '../types';
 
@@ -207,12 +208,25 @@ export const addToSyncQueue = (
   return item;
 };
 
-// Remove or prune item from queue
+// Remove or prune item from queue by queue entry id
 export const removeFromSyncQueue = (id: string): void => {
-  const queue = getSyncQueue().filter((item) => item.id !== id);
+  const queue = getSyncQueue().filter((item) => item.id !== id && item.docId !== id);
   saveSyncQueue(queue);
   notifyStatusChange();
   broadcastToTabs({ type: 'QUEUE_ITEM_REMOVED', id });
+};
+
+// Remove queued items matching a specific document ID and optional collection
+export const removeSyncItemsByDocId = (docId: string, collectionName?: 'members' | 'churchSettings' | 'auditLogs'): void => {
+  const normalizedDocId = (docId || '').toUpperCase().trim();
+  const queue = getSyncQueue().filter((item) => {
+    const matchesDoc = (item.docId || '').toUpperCase().trim() === normalizedDocId;
+    const matchesCol = !collectionName || item.collectionName === collectionName;
+    return !(matchesDoc && matchesCol);
+  });
+  saveSyncQueue(queue);
+  notifyStatusChange();
+  broadcastToTabs({ type: 'QUEUE_ITEM_REMOVED', id: docId });
 };
 
 // Clear all successfully synced items
@@ -258,24 +272,42 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
 
   switch (item.action) {
     case 'CREATE_MEMBER':
-    case 'UPDATE_MEMBER':
     case 'RESTORE_MEMBER': {
       // 1. Central Server DB (shared across all admins)
       try {
         const apiRes = await fetchWithTimeout('/api/members', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(item.payload)
         }, 3000);
         if (apiRes.ok) {
           syncSucceeded = true;
-          // Trigger Firestore write in background without blocking queue
           const docRef = doc(db, 'members', item.docId);
           setDoc(docRef, item.payload, { merge: true }).catch(() => {});
         }
       } catch {}
 
-      // If server was unreachable, attempt Firestore with short timeout
+      if (!syncSucceeded) {
+        const docRef = doc(db, 'members', item.docId);
+        syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 500);
+      }
+      break;
+    }
+
+    case 'UPDATE_MEMBER': {
+      try {
+        const apiRes = await fetchWithTimeout(`/api/members/${encodeURIComponent(item.docId)}`, {
+          method: 'PUT',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(item.payload)
+        }, 3000);
+        if (apiRes.ok) {
+          syncSucceeded = true;
+          const docRef = doc(db, 'members', item.docId);
+          setDoc(docRef, item.payload, { merge: true }).catch(() => {});
+        }
+      } catch {}
+
       if (!syncSucceeded) {
         const docRef = doc(db, 'members', item.docId);
         syncSucceeded = await tryFirestoreWithTimeout(() => setDoc(docRef, item.payload, { merge: true }), 500);
@@ -287,7 +319,7 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
       try {
         const apiRes = await fetchWithTimeout(`/api/members/${encodeURIComponent(item.docId)}`, {
           method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(item.payload || {})
         }, 3000);
         if (apiRes.ok) {
@@ -306,13 +338,17 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
 
     case 'HARD_DELETE_MEMBER': {
       try {
-        const apiRes = await fetchWithTimeout(`/api/members/${encodeURIComponent(item.docId)}`, {
-          method: 'DELETE'
+        const apiRes = await fetchWithTimeout(`/api/members/${encodeURIComponent(item.docId)}?permanent=true`, {
+          method: 'DELETE',
+          headers: getAuthHeaders()
         }, 3000);
         if (apiRes.ok) {
           syncSucceeded = true;
           const docRef = doc(db, 'members', item.docId);
           deleteDoc(docRef).catch(() => {});
+        } else if (apiRes.status === 403 || apiRes.status === 404) {
+          // Do not retry unauthorized or already-removed hard deletes indefinitely
+          syncSucceeded = true;
         }
       } catch {}
 
@@ -327,10 +363,14 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
       try {
         const apiRes = await fetchWithTimeout('/api/settings', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(item.payload)
         }, 3000);
-        if (apiRes.ok) syncSucceeded = true;
+        if (apiRes.ok) {
+          syncSucceeded = true;
+        } else if (apiRes.status === 403) {
+          syncSucceeded = true; // Regular admins cannot overwrite global settings
+        }
       } catch {}
 
       const docRef = doc(db, 'churchSettings', item.docId || 'global');
@@ -346,7 +386,7 @@ const syncSingleItem = async (item: SyncQueueItem): Promise<boolean> => {
       try {
         const apiRes = await fetchWithTimeout('/api/audit-logs', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(item.payload)
         }, 3000);
         if (apiRes.ok) syncSucceeded = true;

@@ -27,7 +27,12 @@ export interface ServerMember {
   createdAt: string;
   updatedAt: string;
   createdBy?: string;
+  registeredBy?: string;
+  createdByUid?: string;
+  createdByEmail?: string;
   updatedBy?: string;
+  updatedByUid?: string;
+  updatedByEmail?: string;
 }
 
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -40,8 +45,14 @@ export const KNOWN_REMOVED_DUPLICATE_IDS = ['LFCM-000045', 'LFCM-000050', 'LFCM-
 // In-memory cache for ultra-fast queries and thread safety
 let membersCache: ServerMember[] | null = null;
 
-export const sanitizeServerMember = (item: any): ServerMember => {
+export const sanitizeServerMember = (item: any, isNew = true): ServerMember => {
   const memId = String(item.memberId || item.id || `LFCM-${String(Date.now()).slice(-6)}`).trim();
+  const createdByVal = typeof item.createdBy === 'string' && item.createdBy.trim()
+    ? item.createdBy.trim()
+    : (typeof item.registeredBy === 'string' && item.registeredBy.trim() ? item.registeredBy.trim() : undefined);
+  const registeredByVal = typeof item.registeredBy === 'string' && item.registeredBy.trim()
+    ? item.registeredBy.trim()
+    : createdByVal;
   return {
     id: memId,
     memberId: memId,
@@ -67,8 +78,13 @@ export const sanitizeServerMember = (item: any): ServerMember => {
     deletedBy: item.deletedBy || null,
     createdAt: item.createdAt || new Date().toISOString(),
     updatedAt: item.updatedAt || new Date().toISOString(),
-    createdBy: item.createdBy || 'Administrator',
-    updatedBy: item.updatedBy || 'Administrator'
+    createdBy: createdByVal || (isNew ? 'Administrator' : undefined),
+    registeredBy: registeredByVal || (isNew ? (createdByVal || 'Administrator') : undefined),
+    createdByUid: typeof item.createdByUid === 'string' && item.createdByUid.trim() ? item.createdByUid.trim() : undefined,
+    createdByEmail: typeof item.createdByEmail === 'string' && item.createdByEmail.trim() ? item.createdByEmail.trim().toLowerCase() : undefined,
+    updatedBy: item.updatedBy || (isNew ? 'Administrator' : undefined),
+    updatedByUid: typeof item.updatedByUid === 'string' && item.updatedByUid.trim() ? item.updatedByUid.trim() : undefined,
+    updatedByEmail: typeof item.updatedByEmail === 'string' && item.updatedByEmail.trim() ? item.updatedByEmail.trim().toLowerCase() : undefined
   };
 };
 
@@ -99,7 +115,7 @@ export const initMembersDb = (): ServerMember[] => {
       if (Array.isArray(parsed) && parsed.length > 0) {
         membersCache = parsed
           .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.memberId) && !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.id))
-          .map(sanitizeServerMember);
+          .map((m: any) => sanitizeServerMember(m, true));
         return membersCache;
       }
     }
@@ -113,7 +129,7 @@ export const initMembersDb = (): ServerMember[] => {
 
     membersCache = seedData
       .filter((m: any) => !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.memberId) && !KNOWN_REMOVED_DUPLICATE_IDS.includes(m.id))
-      .map(sanitizeServerMember);
+      .map((m: any) => sanitizeServerMember(m, true));
     persistMembersToDisk(membersCache);
     return membersCache;
   } catch (err) {
@@ -133,39 +149,169 @@ export const getMemberById = (id: string): ServerMember | undefined => {
   return list.find((m) => m.id.toLowerCase() === normalized || m.memberId.toLowerCase() === normalized);
 };
 
-export const upsertMember = (data: any, adminName?: string): ServerMember => {
-  const current = getAllMembers();
-  const sanitized = sanitizeServerMember(data);
-  if (adminName && !sanitized.createdBy) {
-    sanitized.createdBy = adminName;
-  }
-  if (adminName) {
-    sanitized.updatedBy = adminName;
-  }
-  sanitized.updatedAt = new Date().toISOString();
+const extractNumericSequence = (memberId: string, prefix: string): number => {
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = memberId.toUpperCase().match(new RegExp(`^${escaped}-(\\d+)$`));
+  if (match) return parseInt(match[1], 10) || 0;
+  const anyDigits = memberId.match(/(\d+)$/);
+  return anyDigits ? parseInt(anyDigits[1], 10) || 0 : 0;
+};
 
-  const idx = current.findIndex(
-    (m) => m.id.toUpperCase() === sanitized.id.toUpperCase() || m.memberId.toUpperCase() === sanitized.memberId.toUpperCase()
+export const reserveNextMemberId = (): string => {
+  const settings = getChurchSettingsServer();
+  const prefix = String(settings.memberIdPrefix || 'LFCM').trim().toUpperCase();
+  const current = getAllMembers();
+  const existingIds = new Set(current.map((m) => (m.memberId || m.id || '').toUpperCase()));
+
+  let maxSeq = 0;
+  for (const m of current) {
+    const seq = extractNumericSequence(m.memberId || m.id || '', prefix);
+    if (seq > maxSeq) maxSeq = seq;
+  }
+
+  let nextSeq = Math.max(Number(settings.nextSequenceNumber) || 1, maxSeq + 1);
+  while (
+    existingIds.has(`${prefix}-${String(nextSeq).padStart(6, '0')}`) ||
+    KNOWN_REMOVED_DUPLICATE_IDS.includes(`${prefix}-${String(nextSeq).padStart(6, '0')}`)
+  ) {
+    nextSeq++;
+  }
+
+  const assignedId = `${prefix}-${String(nextSeq).padStart(6, '0')}`;
+  saveChurchSettingsServer({ nextSequenceNumber: nextSeq + 1 });
+  return assignedId;
+};
+
+export interface AdminActorMeta {
+  name?: string;
+  uid?: string;
+  email?: string;
+}
+
+const isGenericCreator = (val?: string): boolean => {
+  if (!val) return true;
+  const norm = val.toLowerCase().trim();
+  return norm === '' || norm === 'administrator' || norm === 'admin' || norm === 'unknown';
+};
+
+export const upsertMember = (
+  data: any,
+  adminInfo?: string | AdminActorMeta,
+  options?: { isCreate?: boolean; preventCollision?: boolean }
+): ServerMember => {
+  const current = getAllMembers();
+  const actor: AdminActorMeta =
+    typeof adminInfo === 'string'
+      ? { name: adminInfo }
+      : (adminInfo || {});
+  const actorName = (actor.name || '').trim();
+  const actorUid = (actor.uid || '').trim();
+  const actorEmail = (actor.email || '').trim().toLowerCase();
+
+  let requestedId = String(data?.memberId || data?.id || '').trim();
+  if (!requestedId) {
+    requestedId = reserveNextMemberId();
+  }
+
+  const existingIdx = current.findIndex(
+    (m) =>
+      m.id.toUpperCase() === requestedId.toUpperCase() ||
+      m.memberId.toUpperCase() === requestedId.toUpperCase()
   );
 
+  // If this is a CREATE request and the requested ID already belongs to a DIFFERENT person,
+  // allocate a fresh atomic ID so two concurrent admins never overwrite each other.
+  let idx = existingIdx;
+  if (idx >= 0 && options?.isCreate && options?.preventCollision) {
+    const existing = current[idx];
+    const sameName =
+      existing.fullName.toLowerCase().trim() === String(data?.fullName || '').toLowerCase().trim();
+    const existingPhone = (existing.phoneNumber || '').replace(/\D/g, '').slice(-10);
+    const incomingPhone = String(data?.phoneNumber || '').replace(/\D/g, '').slice(-10);
+    const samePhone = existingPhone && incomingPhone && existingPhone === incomingPhone;
+
+    if (!sameName && !samePhone) {
+      requestedId = reserveNextMemberId();
+      idx = -1;
+    }
+  }
+
+  const now = new Date().toISOString();
+  let finalMember: ServerMember;
   let updatedList: ServerMember[];
+
   if (idx >= 0) {
-    updatedList = [...current];
-    updatedList[idx] = {
-      ...current[idx],
-      ...sanitized,
-      createdAt: current[idx].createdAt || sanitized.createdAt
+    const existing = current[idx];
+    const patch: Record<string, any> = {};
+    const updatableFields: (keyof ServerMember)[] = [
+      'fullName', 'phoneNumber', 'dateOfBirth', 'gender', 'email', 'address',
+      'department', 'unit', 'membershipStatus', 'baptismStatus', 'maritalStatus',
+      'dateJoined', 'emergencyContact', 'emergencyContactPhone', 'photoURL',
+      'photoPath', 'notes', 'isDeleted', 'deletedAt', 'deletedBy'
+    ];
+    for (const key of updatableFields) {
+      if (data[key] !== undefined) {
+        patch[key] = data[key];
+      }
+    }
+
+    // Preserve original creator/registration accountability fields strictly on updates
+    const preservedCreatedBy = !isGenericCreator(existing.createdBy)
+      ? existing.createdBy
+      : (data.createdBy || existing.createdBy || actorName || 'Administrator');
+    const preservedRegisteredBy = existing.registeredBy || preservedCreatedBy;
+    const preservedCreatedByUid = existing.createdByUid || (!isGenericCreator(existing.createdBy) ? undefined : (data.createdByUid || actorUid || undefined));
+    const preservedCreatedByEmail = existing.createdByEmail || (!isGenericCreator(existing.createdBy) ? undefined : (data.createdByEmail || actorEmail || undefined));
+
+    const mergedRaw = {
+      ...existing,
+      ...patch,
+      id: existing.id,
+      memberId: existing.memberId,
+      createdAt: existing.createdAt || now,
+      createdBy: preservedCreatedBy,
+      registeredBy: preservedRegisteredBy,
+      createdByUid: preservedCreatedByUid,
+      createdByEmail: preservedCreatedByEmail,
+      updatedAt: now,
+      updatedBy: actorName || data.updatedBy || existing.updatedBy || 'Administrator',
+      updatedByUid: actorUid || data.updatedByUid || existing.updatedByUid || undefined,
+      updatedByEmail: actorEmail || data.updatedByEmail || existing.updatedByEmail || undefined
     };
+
+    finalMember = sanitizeServerMember(mergedRaw, false);
+    if (!finalMember.createdBy) finalMember.createdBy = preservedCreatedBy;
+    if (!finalMember.registeredBy) finalMember.registeredBy = preservedRegisteredBy;
+
+    updatedList = [...current];
+    updatedList[idx] = finalMember;
   } else {
-    updatedList = [sanitized, ...current];
+    const resolvedCreatedBy = actorName || data.createdBy || data.registeredBy || 'Administrator';
+    const createdRaw = {
+      ...data,
+      id: requestedId,
+      memberId: requestedId,
+      isDeleted: Boolean(data.isDeleted),
+      createdAt: data.createdAt || now,
+      updatedAt: now,
+      createdBy: resolvedCreatedBy,
+      registeredBy: resolvedCreatedBy,
+      createdByUid: actorUid || data.createdByUid || undefined,
+      createdByEmail: actorEmail || data.createdByEmail || undefined,
+      updatedBy: actorName || data.updatedBy || resolvedCreatedBy,
+      updatedByUid: actorUid || data.updatedByUid || undefined,
+      updatedByEmail: actorEmail || data.updatedByEmail || undefined
+    };
+    finalMember = sanitizeServerMember(createdRaw, true);
+    updatedList = [finalMember, ...current];
   }
 
   membersCache = updatedList;
   persistMembersToDisk(updatedList);
-  return sanitized;
+  return finalMember;
 };
 
-export const deleteMemberById = (id: string, adminName = 'Administrator'): ServerMember | null => {
+export const deleteMemberById = (id: string, adminInfo?: string | AdminActorMeta): ServerMember | null => {
   const current = getAllMembers();
   const normalized = id.toUpperCase().trim();
   const idx = current.findIndex(
@@ -174,6 +320,12 @@ export const deleteMemberById = (id: string, adminName = 'Administrator'): Serve
 
   if (idx < 0) return null;
 
+  const actor: AdminActorMeta =
+    typeof adminInfo === 'string'
+      ? { name: adminInfo }
+      : (adminInfo || {});
+  const adminName = actor.name || 'Administrator';
+
   const target = current[idx];
   const updated: ServerMember = {
     ...target,
@@ -181,7 +333,9 @@ export const deleteMemberById = (id: string, adminName = 'Administrator'): Serve
     deletedAt: new Date().toISOString(),
     deletedBy: adminName,
     updatedAt: new Date().toISOString(),
-    updatedBy: adminName
+    updatedBy: adminName,
+    updatedByUid: actor.uid || target.updatedByUid,
+    updatedByEmail: actor.email || target.updatedByEmail
   };
 
   const updatedList = [...current];
@@ -189,6 +343,21 @@ export const deleteMemberById = (id: string, adminName = 'Administrator'): Serve
   membersCache = updatedList;
   persistMembersToDisk(updatedList);
   return updated;
+};
+
+export const hardDeleteMemberById = (id: string): ServerMember | null => {
+  const current = getAllMembers();
+  const normalized = id.toUpperCase().trim();
+  const idx = current.findIndex(
+    (m) => m.id.toUpperCase() === normalized || m.memberId.toUpperCase() === normalized
+  );
+  if (idx < 0) return null;
+
+  const [removed] = current.slice(idx, idx + 1);
+  const updatedList = current.filter((_, i) => i !== idx);
+  membersCache = updatedList;
+  persistMembersToDisk(updatedList);
+  return removed;
 };
 
 // Reconcile and synchronize incoming members from any admin client
@@ -207,10 +376,11 @@ export const syncMembersBatch = (
   }
 
   let newOrUpdatedCount = 0;
+  let dirty = false;
 
   for (const raw of incomingMembers) {
     if (!raw || (!raw.memberId && !raw.id)) continue;
-    const sanitized = sanitizeServerMember(raw);
+    const sanitized = sanitizeServerMember(raw, true);
     const key = sanitized.memberId.toUpperCase();
     if (KNOWN_REMOVED_DUPLICATE_IDS.includes(key)) {
       continue; // Never re-add removed duplicate records
@@ -218,22 +388,42 @@ export const syncMembersBatch = (
     const existing = map.get(key);
 
     if (!existing) {
+      if (isGenericCreator(sanitized.createdBy) && adminName) {
+        sanitized.createdBy = adminName;
+        sanitized.registeredBy = adminName;
+      }
       map.set(key, sanitized);
       newOrUpdatedCount++;
+      dirty = true;
     } else {
-      // Check if client record is newer or has updates
+      // Check if client record is strictly newer than the central server record
       const clientUpdated = new Date(sanitized.updatedAt || sanitized.createdAt || 0).getTime();
       const serverUpdated = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
       if (clientUpdated > serverUpdated) {
-        map.set(key, { ...existing, ...sanitized });
+        const preservedCreatedBy = !isGenericCreator(existing.createdBy)
+          ? existing.createdBy
+          : sanitized.createdBy;
+        const preservedRegisteredBy = existing.registeredBy || preservedCreatedBy;
+        map.set(key, {
+          ...existing,
+          ...sanitized,
+          createdAt: existing.createdAt || sanitized.createdAt,
+          createdBy: preservedCreatedBy,
+          registeredBy: preservedRegisteredBy,
+          createdByUid: existing.createdByUid || sanitized.createdByUid,
+          createdByEmail: existing.createdByEmail || sanitized.createdByEmail
+        });
         newOrUpdatedCount++;
+        dirty = true;
       }
     }
   }
 
   const mergedList = Array.from(map.values());
-  membersCache = mergedList;
-  persistMembersToDisk(mergedList);
+  if (dirty) {
+    membersCache = mergedList;
+    persistMembersToDisk(mergedList);
+  }
 
   return {
     totalCount: mergedList.length,
@@ -399,7 +589,11 @@ export const syncAdminsBatchServer = (incomingAdmins: any[]): Record<string, any
 export const deleteAdminServer = (uid: string): boolean => {
   try {
     const list = getAllAdminsServer();
-    const filtered = list.filter((a) => a.uid !== uid && a.email?.toLowerCase() !== 'lukejirehcane@gmail.com');
+    const filtered = list.filter((a) => {
+      const isPrimarySuper = a.email?.toLowerCase() === 'lukejirehcane@gmail.com';
+      if (isPrimarySuper) return true;
+      return a.uid !== uid;
+    });
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
@@ -412,21 +606,29 @@ export const deleteAdminServer = (uid: string): boolean => {
 };
 
 export const getChurchSettingsServer = (): Record<string, any> => {
+  const defaults = {
+    churchName: "LIVING FAITH CHURCH MAHUTA, KADUNA",
+    memberIdPrefix: "LFCM",
+    logoUrl: "",
+    tagline: "Home of Signs and Wonders",
+    motto: "Home of Signs and Wonders",
+    address: "Living Faith Church (Winners' Chapel), Mahuta, Kaduna, Kaduna State, Nigeria",
+    phoneNumber: "+234 803 000 0000",
+    email: "admin@lfcmahuta.org",
+    seniorPastor: "Resident Pastor",
+    primaryColor: "#000000",
+    secondaryColor: "#dc2626",
+    nextSequenceNumber: 108
+  };
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
       const raw = fs.readFileSync(SETTINGS_FILE, 'utf-8');
-      return JSON.parse(raw);
+      return { ...defaults, ...JSON.parse(raw) };
     }
   } catch (err) {
     console.warn("Could not read server settings file:", err);
   }
-  return {
-    churchName: "Living Faith Church (Winners Chapel) Mahuta",
-    tagline: "Home of Signs and Wonders",
-    address: "Mahuta, Kaduna State, Nigeria",
-    primaryColor: "#059669",
-    secondaryColor: "#dc2626"
-  };
+  return defaults;
 };
 
 export const saveChurchSettingsServer = (settings: Record<string, any>): Record<string, any> => {

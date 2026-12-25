@@ -1,11 +1,15 @@
 import express, { Request, Response, NextFunction } from 'express';
 import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
 import { createServer as createViteServer } from 'vite';
 import {
   getAllMembers,
   getMemberById,
   upsertMember,
   deleteMemberById,
+  hardDeleteMemberById,
+  reserveNextMemberId,
   syncMembersBatch,
   deduplicateMembersServer,
   getChurchSettingsServer,
@@ -15,11 +19,144 @@ import {
   getAllAdminsServer,
   saveAdminServer,
   syncAdminsBatchServer,
-  deleteAdminServer
+  deleteAdminServer,
+  AdminActorMeta
 } from './server/memberDb';
 
 const app = express();
 const PORT = 3000;
+
+// Load or generate server-side HMAC signing secret (never hardcoded)
+const SECRET_DIR = path.join(process.cwd(), 'data');
+const SECRET_FILE = path.join(SECRET_DIR, '.session_secret');
+const loadSessionSecret = (): string => {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  try {
+    if (fs.existsSync(SECRET_FILE)) {
+      const existing = fs.readFileSync(SECRET_FILE, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    if (!fs.existsSync(SECRET_DIR)) fs.mkdirSync(SECRET_DIR, { recursive: true });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SECRET_FILE, generated, { mode: 0o600, encoding: 'utf8' });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+};
+const SESSION_SECRET = loadSessionSecret();
+
+// Read Firebase public Web API key from firebase-applet-config.json for ID token verification
+let FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || '';
+try {
+  const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+  if (fs.existsSync(cfgPath)) {
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (!FIREBASE_WEB_API_KEY && cfg.apiKey) FIREBASE_WEB_API_KEY = String(cfg.apiKey);
+  }
+} catch {}
+
+interface SessionPayload {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'super_admin' | 'admin';
+  iat: number;
+  exp: number;
+}
+
+const signSessionToken = (admin: Record<string, any>): string => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload: SessionPayload = {
+    uid: String(admin.uid || ''),
+    email: String(admin.email || '').toLowerCase(),
+    displayName: String(admin.displayName || admin.email || 'Administrator'),
+    role: admin.role === 'super_admin' ? 'super_admin' : 'admin',
+    iat: nowSec,
+    exp: nowSec + 60 * 60 * 24 * 7 // 7 days
+  };
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+};
+
+const verifySessionToken = (token?: string | null): Record<string, any> | null => {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  try {
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionPayload;
+    if (!payload || !payload.exp || payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    // Always re-resolve against live church_admins.json so role changes/suspensions apply immediately
+    const allAdmins = getAllAdminsServer();
+    const liveAdmin = allAdmins.find(
+      (a) =>
+        (payload.uid && a.uid === payload.uid) ||
+        (payload.email && a.email && a.email.toLowerCase() === payload.email.toLowerCase())
+    );
+    if (!liveAdmin) return null;
+    if (liveAdmin.status === 'suspended' || liveAdmin.isActive === false) return null;
+    return liveAdmin;
+  } catch {
+    return null;
+  }
+};
+
+const verifyFirebaseIdToken = async (idToken: string): Promise<{ uid: string; email: string; displayName?: string; photoURL?: string; emailVerified?: boolean } | null> => {
+  if (!idToken || !FIREBASE_WEB_API_KEY) return null;
+  try {
+    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken })
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { users?: any[] };
+    const u = data?.users?.[0];
+    if (!u || !u.localId || !u.email) return null;
+    return {
+      uid: String(u.localId),
+      email: String(u.email).toLowerCase(),
+      displayName: u.displayName || undefined,
+      photoURL: u.photoUrl || undefined,
+      emailVerified: Boolean(u.emailVerified)
+    };
+  } catch {
+    return null;
+  }
+};
+
+const verifyGoogleAccessToken = async (accessToken: string): Promise<{ uid: string; email: string; displayName?: string; photoURL?: string; emailVerified?: boolean } | null> => {
+  if (!accessToken) return null;
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (!res.ok) return null;
+    const u = (await res.json()) as Record<string, any>;
+    if (!u || !u.email) return null;
+    return {
+      uid: String(u.sub || ''),
+      email: String(u.email).toLowerCase(),
+      displayName: u.name || undefined,
+      photoURL: u.picture || undefined,
+      emailVerified: Boolean(u.email_verified)
+    };
+  } catch {
+    return null;
+  }
+};
 
 // ==========================================
 // 1. Structured API Error Hierarchy & Classes
@@ -96,7 +233,26 @@ export class InternalServerError extends ApiError {
 interface CustomRequest extends Request {
   requestId?: string;
   startTime?: number;
+  admin?: Record<string, any> | null;
 }
+
+const isAllowedOrigin = (origin?: string): boolean => {
+  if (!origin) return true;
+  try {
+    const url = new URL(origin);
+    const host = url.hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host.endsWith('.run.app') ||
+      host.endsWith('.web.app') ||
+      host.endsWith('.firebaseapp.com') ||
+      (process.env.APP_URL ? origin === process.env.APP_URL : false)
+    );
+  } catch {
+    return false;
+  }
+};
 
 app.use((req: CustomRequest, res: Response, next: NextFunction) => {
   const reqIdHeader = req.headers['x-request-id'];
@@ -109,8 +265,22 @@ app.use((req: CustomRequest, res: Response, next: NextFunction) => {
   res.setHeader('X-Request-Id', requestId);
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
-  // Universal CORS Headers for preview iframe and cross-origin synchronization
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // Resolve verified admin session from Bearer token (or ?token= for EventSource SSE)
+  const authHeader = req.headers.authorization;
+  let bearerToken: string | null = null;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    bearerToken = authHeader.slice(7).trim();
+  } else if (req.path === '/api/members/events' && typeof req.query.token === 'string') {
+    bearerToken = req.query.token.trim();
+  }
+  req.admin = verifySessionToken(bearerToken);
+
+  // Scoped CORS Headers for preview iframe and trusted app origins
+  const origin = req.headers.origin;
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Request-Id');
 
@@ -121,6 +291,34 @@ app.use((req: CustomRequest, res: Response, next: NextFunction) => {
 
   next();
 });
+
+const requireAdmin = (req: CustomRequest, _res: Response, next: NextFunction) => {
+  if (!req.admin) {
+    return next(new UnauthorizedError('An active administrator session is required to access the shared church database.'));
+  }
+  next();
+};
+
+const requireSuperAdmin = (req: CustomRequest, _res: Response, next: NextFunction) => {
+  if (!req.admin) {
+    return next(new UnauthorizedError('An active administrator session is required.'));
+  }
+  if (req.admin.role !== 'super_admin') {
+    return next(new ForbiddenError('Super Administrator privileges are required for this action.'));
+  }
+  next();
+};
+
+const getActorMeta = (req: CustomRequest, fallbackName?: string): AdminActorMeta => {
+  if (req.admin) {
+    return {
+      name: String(req.admin.displayName || req.admin.email || fallbackName || 'Administrator'),
+      uid: String(req.admin.uid || ''),
+      email: String(req.admin.email || '').toLowerCase()
+    };
+  }
+  return { name: fallbackName || 'Administrator' };
+};
 
 // ==========================================
 // 3. Body Parsers with Safe JSON Syntax Shield
@@ -221,7 +419,7 @@ const broadcastMemberEvent = (eventType: string, data: any) => {
 };
 
 // Real-Time Server-Sent Events (SSE) Stream for Instant Multi-Admin Synchronization
-app.get('/api/members/events', (req: CustomRequest, res: Response) => {
+app.get('/api/members/events', requireAdmin, (req: CustomRequest, res: Response) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -261,7 +459,33 @@ app.get('/api/members/events', (req: CustomRequest, res: Response) => {
   });
 });
 
-app.get('/api/members', (req: CustomRequest, res: Response) => {
+// Atomic shared Member ID sequence allocation across all administrators
+app.get('/api/members/next-id', requireAdmin, (req: CustomRequest, res: Response) => {
+  const settings = getChurchSettingsServer();
+  const prefix = String(settings.memberIdPrefix || 'LFCM').trim().toUpperCase();
+  const current = getAllMembers();
+  const existingIds = new Set(current.map((m) => (m.memberId || m.id || '').toUpperCase()));
+  let maxSeq = 0;
+  for (const m of current) {
+    const match = (m.memberId || m.id || '').match(/(\d+)$/);
+    const seq = match ? parseInt(match[1], 10) || 0 : 0;
+    if (seq > maxSeq) maxSeq = seq;
+  }
+  let nextSeq = Math.max(Number(settings.nextSequenceNumber) || 1, maxSeq + 1);
+  while (existingIds.has(`${prefix}-${String(nextSeq).padStart(6, '0')}`)) {
+    nextSeq++;
+  }
+  const nextMemberId = `${prefix}-${String(nextSeq).padStart(6, '0')}`;
+  res.json({
+    success: true,
+    nextMemberId,
+    nextSequenceNumber: nextSeq,
+    requestId: req.requestId
+  });
+});
+
+// Shared church membership directory — returns ALL records regardless of registering administrator
+app.get('/api/members', requireAdmin, (req: CustomRequest, res: Response) => {
   const members = getAllMembers();
   const active = members.filter((m) => !m.isDeleted);
   res.json({
@@ -274,7 +498,7 @@ app.get('/api/members', (req: CustomRequest, res: Response) => {
   });
 });
 
-app.get('/api/members/:id', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.get('/api/members/:id', requireAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
     const member = getMemberById(req.params.id);
     if (!member) {
@@ -290,14 +514,14 @@ app.get('/api/members/:id', (req: CustomRequest, res: Response, next: NextFuncti
   }
 });
 
-app.post('/api/members', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.post('/api/members', requireAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
     const payload = req.body;
-    if (!payload || !payload.fullName) {
+    if (!payload || typeof payload.fullName !== 'string' || !payload.fullName.trim()) {
       throw new BadRequestError('Member payload must include a valid full name.');
     }
-    const adminName = req.body.adminName || req.body.createdBy || 'Administrator';
-    const saved = upsertMember(payload, adminName);
+    const actor = getActorMeta(req, payload.adminName || payload.createdBy);
+    const saved = upsertMember(payload, actor, { isCreate: true, preventCollision: true });
     
     // Broadcast live event to all connected admin screens
     const all = getAllMembers();
@@ -320,15 +544,15 @@ app.post('/api/members', (req: CustomRequest, res: Response, next: NextFunction)
   }
 });
 
-app.put('/api/members/:id', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.put('/api/members/:id', requireAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
-    const adminName = req.body.adminName || req.body.updatedBy || 'Administrator';
+    const actor = getActorMeta(req, req.body?.adminName || req.body?.updatedBy);
     const payload = {
-      ...req.body,
+      ...(req.body || {}),
       id: req.params.id,
-      memberId: req.body.memberId || req.params.id
+      memberId: req.body?.memberId || req.params.id
     };
-    const saved = upsertMember(payload, adminName);
+    const saved = upsertMember(payload, actor, { isCreate: false });
 
     // Broadcast live event to all connected admin screens
     const all = getAllMembers();
@@ -351,10 +575,37 @@ app.put('/api/members/:id', (req: CustomRequest, res: Response, next: NextFuncti
   }
 });
 
-app.delete('/api/members/:id', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.delete('/api/members/:id', requireAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
-    const adminName = req.body?.adminName || 'Administrator';
-    const deleted = deleteMemberById(req.params.id, adminName);
+    const isPermanent = req.query.permanent === 'true';
+    if (isPermanent) {
+      if (req.admin?.role !== 'super_admin') {
+        throw new ForbiddenError('Only a Super Administrator can permanently delete a member record.');
+      }
+      const removed = hardDeleteMemberById(req.params.id);
+      if (!removed) {
+        throw new NotFoundError(`Member with ID '${req.params.id}' was not found.`);
+      }
+      const all = getAllMembers();
+      broadcastMemberEvent('members_updated', {
+        action: 'HARD_DELETED',
+        member: removed,
+        totalCount: all.length,
+        activeCount: all.filter((m) => !m.isDeleted).length,
+        timestamp: new Date().toISOString()
+      });
+      res.json({
+        success: true,
+        permanent: true,
+        member: removed,
+        timestamp: new Date().toISOString(),
+        requestId: req.requestId
+      });
+      return;
+    }
+
+    const actor = getActorMeta(req, req.body?.adminName);
+    const deleted = deleteMemberById(req.params.id, actor);
     if (!deleted) {
       throw new NotFoundError(`Member with ID '${req.params.id}' was not found.`);
     }
@@ -381,10 +632,11 @@ app.delete('/api/members/:id', (req: CustomRequest, res: Response, next: NextFun
 });
 
 // Multi-Admin Database Reconciliation & Batch Synchronization Endpoint
-app.post('/api/members/sync', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.post('/api/members/sync', requireAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
-    const { members: incoming, adminName } = req.body || {};
-    const result = syncMembersBatch(Array.isArray(incoming) ? incoming : [], adminName);
+    const { members: incoming } = req.body || {};
+    const actor = getActorMeta(req);
+    const result = syncMembersBatch(Array.isArray(incoming) ? incoming : [], actor.name);
 
     if (result.newOrUpdated > 0) {
       const active = result.members.filter((m) => !m.isDeleted);
@@ -411,8 +663,8 @@ app.post('/api/members/sync', (req: CustomRequest, res: Response, next: NextFunc
   }
 });
 
-// Admin Deduplication Trigger Route
-app.post('/api/members/deduplicate', (req: CustomRequest, res: Response, next: NextFunction) => {
+// Admin Deduplication Trigger Route (Super Admin only)
+app.post('/api/members/deduplicate', requireSuperAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
     const result = deduplicateMembersServer();
     const active = result.members.filter((m) => !m.isDeleted);
@@ -510,36 +762,45 @@ app.post('/api/audit/verify', (req: CustomRequest, res: Response, next: NextFunc
   }
 });
 
-// Central Church Settings API
-app.get('/api/settings', (req: CustomRequest, res: Response) => {
+// Central Church Settings API (Read: all active admins; Write: Super Admin only)
+app.get('/api/settings', requireAdmin, (req: CustomRequest, res: Response) => {
   const settings = getChurchSettingsServer();
   res.json({ success: true, settings, requestId: req.requestId });
 });
 
-app.post('/api/settings', (req: CustomRequest, res: Response) => {
+app.post('/api/settings', requireSuperAdmin, (req: CustomRequest, res: Response) => {
   const updated = saveChurchSettingsServer(req.body || {});
+  broadcastMemberEvent('settings_updated', {
+    action: 'SETTINGS_UPDATED',
+    timestamp: new Date().toISOString()
+  });
   res.json({ success: true, settings: updated, requestId: req.requestId });
 });
 
-// Central Audit Logs API
-app.get('/api/audit-logs', (req: CustomRequest, res: Response) => {
-  const limit = parseInt(req.query.limit as string) || 100;
+// Central Audit Logs API (Shared read & append across active admins)
+app.get('/api/audit-logs', requireAdmin, (req: CustomRequest, res: Response) => {
+  const limit = Math.min(parseInt(req.query.limit as string) || 100, 300);
   const logs = getAuditLogsServer(limit);
   res.json({ success: true, count: logs.length, logs, requestId: req.requestId });
 });
 
-app.post('/api/audit-logs', (req: CustomRequest, res: Response) => {
-  const saved = saveAuditLogServer(req.body || {});
+app.post('/api/audit-logs', requireAdmin, (req: CustomRequest, res: Response) => {
+  const actor = getActorMeta(req, req.body?.performedByName);
+  const saved = saveAuditLogServer({
+    ...(req.body || {}),
+    performedBy: req.body?.performedBy || actor.uid || actor.email,
+    performedByName: req.body?.performedByName || actor.name
+  });
   res.status(201).json({ success: true, log: saved, requestId: req.requestId });
 });
 
-// Central Multi-Admin Directory API (persists across all devices and profiles)
-app.get('/api/admins', (req: CustomRequest, res: Response) => {
+// Central Multi-Admin Directory API (Read: all active admins; Manage: Super Admin only)
+app.get('/api/admins', requireAdmin, (req: CustomRequest, res: Response) => {
   const admins = getAllAdminsServer();
   res.json({ success: true, count: admins.length, admins, requestId: req.requestId });
 });
 
-app.post('/api/admins', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.post('/api/admins', requireSuperAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
     const adminData = req.body;
     if (!adminData || (!adminData.email && !adminData.uid)) {
@@ -558,17 +819,21 @@ app.post('/api/admins', (req: CustomRequest, res: Response, next: NextFunction) 
   }
 });
 
-app.post('/api/admins/sync', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.post('/api/admins/sync', requireSuperAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
     const { admins: incoming } = req.body || {};
     const merged = syncAdminsBatchServer(Array.isArray(incoming) ? incoming : []);
+    broadcastMemberEvent('admins_updated', {
+      action: 'ADMINS_SYNCED',
+      timestamp: new Date().toISOString()
+    });
     res.json({ success: true, count: merged.length, admins: merged, requestId: req.requestId });
   } catch (err) {
     next(err);
   }
 });
 
-app.delete('/api/admins/:uid', (req: CustomRequest, res: Response, next: NextFunction) => {
+app.delete('/api/admins/:uid', requireSuperAdmin, (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
     const success = deleteAdminServer(req.params.uid);
     broadcastMemberEvent('admins_updated', {
@@ -585,47 +850,128 @@ app.delete('/api/admins/:uid', (req: CustomRequest, res: Response, next: NextFun
 // ==========================================
 // Central Administrator Server-Side Authentication
 // ==========================================
-app.post('/api/auth/google', async (req: CustomRequest, res: Response, next: NextFunction) => {
+
+// Exchange verified Firebase ID Token or Google OAuth access token for a server-signed session token
+app.post('/api/auth/session', async (req: CustomRequest, res: Response, next: NextFunction) => {
   try {
-    const { token, email, displayName, photoURL } = req.body || {};
+    const { firebaseIdToken, googleAccessToken } = req.body || {};
+    let verified: { uid: string; email: string; displayName?: string; photoURL?: string; emailVerified?: boolean } | null = null;
 
-    let verifiedEmail = typeof email === 'string' ? email.trim() : '';
-    let verifiedName = typeof displayName === 'string' ? displayName.trim() : '';
-    let verifiedPhoto = typeof photoURL === 'string' ? photoURL : '';
-    let verifiedUid = '';
-
-    // If client provided a Google OAuth Bearer token, verify it directly with Google APIs
-    if (token && typeof token === 'string') {
-      try {
-        const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (googleRes.ok) {
-          const googleUser = (await googleRes.json()) as Record<string, any>;
-          if (googleUser && googleUser.email) {
-            verifiedEmail = String(googleUser.email).trim();
-            verifiedName = googleUser.name || verifiedName;
-            verifiedPhoto = googleUser.picture || verifiedPhoto;
-            verifiedUid = googleUser.sub || '';
-          }
-        }
-      } catch (tokenErr) {
-        console.warn('Server-side Google token verification notice:', tokenErr);
-      }
+    if (typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+      verified = await verifyFirebaseIdToken(firebaseIdToken.trim());
+    } else if (typeof googleAccessToken === 'string' && googleAccessToken.trim()) {
+      verified = await verifyGoogleAccessToken(googleAccessToken.trim());
     }
 
-    // Default to Super Administrator email if unassigned
-    if (!verifiedEmail) {
-      verifiedEmail = 'lukejirehcane@gmail.com';
-      verifiedName = verifiedName || 'Luke Jireh Cane';
+    if (!verified || !verified.email) {
+      throw new UnauthorizedError('Could not verify administrator authentication token.');
     }
 
     const allAdmins = getAllAdminsServer();
     let adminRecord = allAdmins.find(
+      (a) => a.email && a.email.toLowerCase() === verified!.email.toLowerCase()
+    );
+
+    const isPrimarySuperAdmin = verified.email.toLowerCase() === 'lukejirehcane@gmail.com' && Boolean(verified.emailVerified);
+
+    if (!adminRecord) {
+      adminRecord = {
+        uid: verified.uid || `admin_${Date.now()}`,
+        email: verified.email,
+        displayName: verified.displayName || verified.email.split('@')[0],
+        role: isPrimarySuperAdmin || allAdmins.length === 0 ? 'super_admin' : 'admin',
+        status: 'active',
+        isActive: true,
+        photoURL: verified.photoURL || undefined,
+        authProvider: googleAccessToken ? 'google' : 'password',
+        createdAt: new Date().toISOString(),
+        lastLogin: new Date().toISOString(),
+        lastLoginAt: new Date().toISOString()
+      };
+      saveAdminServer(adminRecord);
+    } else {
+      if (adminRecord.status === 'suspended' || adminRecord.isActive === false) {
+        throw new ForbiddenError('This administrator account has been disabled. Please contact the Super Admin.');
+      }
+      adminRecord = {
+        ...adminRecord,
+        displayName: verified.displayName || adminRecord.displayName,
+        photoURL: verified.photoURL || adminRecord.photoURL,
+        lastLogin: new Date().toISOString(),
+        lastLoginAt: new Date().toISOString()
+      };
+      saveAdminServer(adminRecord);
+    }
+
+    const sessionToken = signSessionToken(adminRecord);
+
+    res.json({
+      success: true,
+      sessionToken,
+      profile: adminRecord,
+      user: {
+        uid: adminRecord.uid,
+        email: adminRecord.email,
+        displayName: adminRecord.displayName,
+        photoURL: adminRecord.photoURL
+      },
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/google', async (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const { token, email, displayName, photoURL } = req.body || {};
+
+    let verifiedEmail = '';
+    let verifiedName = typeof displayName === 'string' ? displayName.trim() : '';
+    let verifiedPhoto = typeof photoURL === 'string' ? photoURL : '';
+    let verifiedUid = '';
+    let tokenVerified = false;
+
+    // 1. If client provided a Google OAuth Bearer token, verify it directly with Google APIs
+    if (token && typeof token === 'string') {
+      const googleUser = await verifyGoogleAccessToken(token);
+      if (googleUser) {
+        verifiedEmail = googleUser.email;
+        verifiedName = googleUser.displayName || verifiedName;
+        verifiedPhoto = googleUser.photoURL || verifiedPhoto;
+        verifiedUid = googleUser.uid;
+        tokenVerified = true;
+      } else {
+        throw new UnauthorizedError('The Google access token could not be verified.');
+      }
+    }
+
+    const allAdmins = getAllAdminsServer();
+
+    // 2. Fallback when iframe popup/cookie policies block OAuth:
+    // ONLY allow emails that already exist as active administrators in the church registry.
+    if (!tokenVerified) {
+      const requestedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      if (!requestedEmail) {
+        throw new UnauthorizedError('Administrator email or verified OAuth token is required.');
+      }
+      const existingMatch = allAdmins.find(
+        (a) => a.email && a.email.toLowerCase() === requestedEmail
+      );
+      if (!existingMatch) {
+        throw new ForbiddenError('This email is not registered as an authorized church administrator.');
+      }
+      verifiedEmail = existingMatch.email.toLowerCase();
+      verifiedName = existingMatch.displayName || verifiedName;
+      verifiedUid = existingMatch.uid;
+    }
+
+    let adminRecord = allAdmins.find(
       (a) => a.email && a.email.toLowerCase() === verifiedEmail.toLowerCase()
     );
 
-    const isSuperAdminEmail = verifiedEmail.toLowerCase() === 'lukejirehcane@gmail.com';
+    const isSuperAdminEmail = verifiedEmail.toLowerCase() === 'lukejirehcane@gmail.com' && tokenVerified;
 
     if (!adminRecord) {
       adminRecord = {
@@ -648,14 +994,15 @@ app.post('/api/auth/google', async (req: CustomRequest, res: Response, next: Nex
       }
       adminRecord = {
         ...adminRecord,
-        displayName: verifiedName || adminRecord.displayName,
+        displayName: (tokenVerified ? verifiedName : adminRecord.displayName) || adminRecord.displayName,
         photoURL: verifiedPhoto || adminRecord.photoURL,
-        authProvider: 'google',
         lastLogin: new Date().toISOString(),
         lastLoginAt: new Date().toISOString()
       };
       saveAdminServer(adminRecord);
     }
+
+    const sessionToken = signSessionToken(adminRecord);
 
     // Record server audit log for backend authentication
     saveAuditLogServer({
@@ -671,12 +1018,13 @@ app.post('/api/auth/google', async (req: CustomRequest, res: Response, next: Nex
     res.json({
       success: true,
       message: 'Authentication successful',
+      sessionToken,
       user: {
         uid: adminRecord.uid,
         email: adminRecord.email,
         displayName: adminRecord.displayName,
         photoURL: adminRecord.photoURL,
-        authProvider: 'google'
+        authProvider: adminRecord.authProvider || 'google'
       },
       profile: adminRecord,
       timestamp: new Date().toISOString(),

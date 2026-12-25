@@ -28,8 +28,13 @@
         "deletedBy": { "type": "string", "description": "Admin UID who soft-deleted the record" },
         "createdAt": { "type": "string", "description": "Creation timestamp" },
         "updatedAt": { "type": "string", "description": "Last updated timestamp" },
-        "createdBy": { "type": "string", "description": "Admin UID who created the record" },
-        "updatedBy": { "type": "string", "description": "Admin UID who updated the record" }
+        "createdBy": { "type": "string", "description": "Display name or identifier of the admin who originally registered the member" },
+        "registeredBy": { "type": "string", "description": "Display name of the admin who originally registered the member" },
+        "createdByUid": { "type": "string", "description": "Admin UID who originally registered the member" },
+        "createdByEmail": { "type": "string", "description": "Admin email who originally registered the member" },
+        "updatedBy": { "type": "string", "description": "Display name or identifier of the admin who last updated the record" },
+        "updatedByUid": { "type": "string", "description": "Admin UID who last updated the record" },
+        "updatedByEmail": { "type": "string", "description": "Admin email who last updated the record" }
       },
       "required": ["memberId", "fullName", "phoneNumber", "dateOfBirth", "isDeleted"]
     },

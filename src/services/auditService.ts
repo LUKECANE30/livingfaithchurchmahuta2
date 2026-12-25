@@ -1,5 +1,6 @@
 import { collection, addDoc, getDocs, query, orderBy, limit, where } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { getAuthHeaders, getSessionToken } from '../lib/authSession';
 import { AuditLog, AuditAction } from '../types';
 import { addToSyncQueue, isEffectiveOnline } from './offlineSyncService';
 
@@ -49,7 +50,7 @@ export const logAuditEvent = async (
   try {
     fetch('/api/audit-logs', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(newLog)
     }).catch(() => {});
   } catch {
@@ -65,26 +66,78 @@ export const logAuditEvent = async (
 };
 
 export const getRecentAuditLogs = async (maxCount = 100): Promise<AuditLog[]> => {
+  const mergedMap = new Map<string, AuditLog>();
+
+  // 1. Central Server API (shared across all 4 administrator accounts)
+  if (getSessionToken()) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const res = await fetch(`/api/audit-logs?limit=${encodeURIComponent(String(maxCount))}`, {
+        headers: getAuthHeaders(),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.logs)) {
+          for (const raw of data.logs) {
+            const entry: AuditLog = {
+              id: raw.id || `audit_${Date.now()}_${Math.random()}`,
+              action: raw.action,
+              performedBy: raw.performedBy || raw.adminUid || '',
+              performedByName: raw.performedByName || raw.adminName || 'Administrator',
+              performedByEmail: raw.performedByEmail,
+              targetType: raw.targetType || 'auth',
+              description: raw.description || (typeof raw.details === 'string' ? raw.details : ''),
+              targetId: raw.targetId || raw.targetMemberId || '',
+              targetMemberId: raw.targetMemberId,
+              targetMemberName: raw.targetMemberName,
+              timestamp: raw.timestamp || new Date().toISOString(),
+              details: raw.details || {}
+            };
+            mergedMap.set(entry.id, entry);
+          }
+        }
+      }
+    } catch {
+      // continue to Firestore/local fallback
+    }
+  }
+
+  // 2. Also merge Cloud Firestore logs when available
   try {
     const q = query(
       collection(db, AUDIT_COLLECTION),
       orderBy('timestamp', 'desc'),
       limit(maxCount)
     );
-    const snap = await getDocs(q);
-    const logs: AuditLog[] = [];
-    snap.forEach((d) => {
-      logs.push({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) });
-    });
-    if (logs.length > 0) {
-      localStorage.setItem(LOCAL_AUDIT_KEY, JSON.stringify(logs));
-      return logs;
+    const snap = await Promise.race([
+      getDocs(q),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+    ]);
+    if (snap) {
+      snap.forEach((d) => {
+        if (!mergedMap.has(d.id)) {
+          mergedMap.set(d.id, { id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) });
+        }
+      });
     }
   } catch (error) {
-    console.warn("Could not query audit logs from Firestore, reading local cache:", error);
+    console.warn("Could not query audit logs from Firestore, using shared server/local logs:", error);
   }
 
-  // Local fallback
+  if (mergedMap.size > 0) {
+    const sorted = Array.from(mergedMap.values())
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .slice(0, maxCount);
+    try {
+      localStorage.setItem(LOCAL_AUDIT_KEY, JSON.stringify(sorted));
+    } catch {}
+    return sorted;
+  }
+
+  // 3. Local fallback
   try {
     const raw = localStorage.getItem(LOCAL_AUDIT_KEY);
     if (raw) return JSON.parse(raw);

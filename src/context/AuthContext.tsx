@@ -23,9 +23,33 @@ import {
 } from '../services/adminService';
 import { logAuditEvent } from '../services/auditService';
 import { ensureGsiScriptLoaded } from '../services/calendarService';
+import { setSessionToken, clearSessionToken, getSessionToken } from '../lib/authSession';
 import firebaseConfigJson from '../../firebase-applet-config.json';
 
 const GOOGLE_AUTH_SESSION_KEY = 'church_google_auth_session';
+
+const exchangeForServerSession = async (params: {
+  firebaseIdToken?: string;
+  googleAccessToken?: string;
+}): Promise<{ sessionToken?: string; profile?: AdminUser } | null> => {
+  try {
+    const res = await fetch('/api/auth/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && data.sessionToken) {
+        setSessionToken(data.sessionToken);
+        return { sessionToken: data.sessionToken, profile: data.profile as AdminUser | undefined };
+      }
+    }
+  } catch (err) {
+    console.warn('Could not exchange token for central server session:', err);
+  }
+  return null;
+};
 
 interface AuthContextType {
   currentUser: User | null;
@@ -85,7 +109,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setCurrentUser(user);
         setIsDemoMode(false);
         try {
-          let profile = await getAdminProfile(user.uid);
+          // Exchange Firebase ID token for verified central server session token
+          const idToken = await user.getIdToken().catch(() => '');
+          let serverProfile: AdminUser | undefined;
+          if (idToken) {
+            const sessionRes = await exchangeForServerSession({ firebaseIdToken: idToken });
+            serverProfile = sessionRes?.profile;
+          }
+
+          let profile = serverProfile || (await getAdminProfile(user.uid));
           
           // If not found by UID, check if this email was pre-authorized
           if ((!profile || isTestAdmin(profile)) && user.email) {
@@ -104,15 +136,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
 
           if (profile && !isTestAdmin(profile)) {
-            // Check suspension
             if (profile.status === 'suspended' || profile.isActive === false) {
               console.warn("Suspended user session detected");
             }
             setAdminProfile(profile);
           } else {
-            // Check existing admins count to decide default role
             const existingAdmins = await getAllAdmins();
-            const isFirstSuperUser = existingAdmins.length === 0 || user.email?.toLowerCase() === 'lukejirehcane@gmail.com';
+            const isFirstSuperUser = existingAdmins.length === 0 || (user.email?.toLowerCase() === 'lukejirehcane@gmail.com' && user.emailVerified);
             
             const newProfile: AdminUser = {
               uid: user.uid,
@@ -140,6 +170,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (rawGoogle) {
             const parsed = JSON.parse(rawGoogle);
             if (parsed && parsed.profile && parsed.profile.status === 'active' && !isTestAdmin(parsed.profile)) {
+              // Ensure a valid central server session token exists for this restored authorized account
+              if (!getSessionToken() && parsed.profile.email) {
+                try {
+                  const res = await fetch('/api/auth/google', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email: parsed.profile.email })
+                  });
+                  if (res.ok) {
+                    const data = await res.json();
+                    if (data.sessionToken) setSessionToken(data.sessionToken);
+                    if (data.profile) parsed.profile = data.profile;
+                  }
+                } catch {}
+              }
               setAdminProfile(parsed.profile);
               setCurrentUser(parsed.user as User);
               setIsDemoMode(false);
@@ -261,9 +306,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setError(null);
     try {
       const cred = await signInWithEmailAndPassword(auth, email, pass);
-      const profile = await getAdminProfile(cred.user.uid);
+      const idToken = await cred.user.getIdToken().catch(() => '');
+      let serverProfile: AdminUser | undefined;
+      if (idToken) {
+        const sessionRes = await exchangeForServerSession({ firebaseIdToken: idToken });
+        serverProfile = sessionRes?.profile;
+      }
+      const profile = serverProfile || (await getAdminProfile(cred.user.uid));
       if (profile) {
         if (profile.status === 'suspended' || profile.isActive === false) {
+          clearSessionToken();
           await signOut(auth);
           throw new Error("This administrator account has been disabled. Please contact the Super Admin.");
         }
@@ -336,6 +388,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     throw new Error('No verified email address found on Google account.');
                   }
 
+                  // Exchange Google access token for central server session token
+                  await exchangeForServerSession({ googleAccessToken: tokenResponse.access_token });
+
                   // Attempt Firebase credential sign-in if possible
                   let firebaseUser: User | null = null;
                   try {
@@ -391,33 +446,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Secondary Strategy: Firebase signInWithPopup
     try {
       const result = await signInWithPopup(auth, googleAuthProvider);
+      const idToken = await result.user.getIdToken().catch(() => '');
+      if (idToken) {
+        await exchangeForServerSession({ firebaseIdToken: idToken });
+      }
       await processAuthenticatedUser(result.user, 'google');
       return;
     } catch (fbErr) {
       console.warn("Firebase popup sign-in attempt notice, engaging backend authentication:", fbErr);
     }
 
-    // Tertiary Strategy: Backend Server-Side Google Administrator Authentication
-    // Direct server-to-server authentication that completely bypasses browser iframe popup and cookie blocks
+    // Tertiary Strategy: Backend Server-Side Administrator Session (ONLY for pre-authorized active admin emails)
     try {
-      const targetEmail = (emailOverride || 'lukejirehcane@gmail.com').trim();
+      const targetEmail = (emailOverride || '').trim();
+      if (!targetEmail) {
+        throw new Error('Please enter your registered administrator email address to sign in.');
+      }
       const backendRes = await fetch('/api/auth/google', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: targetEmail,
-          displayName: targetEmail.toLowerCase() === 'lukejirehcane@gmail.com' ? 'Luke Jireh Cane' : targetEmail.split('@')[0]
-        })
+        body: JSON.stringify({ email: targetEmail })
       });
 
       if (backendRes.ok) {
         const authData = await backendRes.json();
         if (authData.success && authData.user) {
+          if (authData.sessionToken) {
+            setSessionToken(authData.sessionToken);
+          }
           await processAuthenticatedUser(authData.user as User, 'google');
           return;
         }
       }
-      throw new Error("Backend authentication service could not verify administrator session.");
+      const errBody = await backendRes.json().catch(() => null);
+      throw new Error(errBody?.error?.message || "Backend authentication service could not verify administrator session.");
     } catch (backendErr: any) {
       const msg = backendErr?.message || 'Authentication could not be completed. Please retry.';
       setError(msg);
@@ -527,6 +589,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     localStorage.removeItem(GOOGLE_AUTH_SESSION_KEY);
     localStorage.removeItem(DEMO_USER_KEY);
+    clearSessionToken();
     setAdminProfile(null);
     setCurrentUser(null);
     setIsDemoMode(false);

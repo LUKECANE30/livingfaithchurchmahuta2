@@ -9,6 +9,7 @@ import {
   onSnapshot 
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { getAuthHeaders, getSessionToken } from '../lib/authSession';
 import { AdminUser, AdminRole } from '../types';
 import { logAuditEvent } from './auditService';
 
@@ -109,23 +110,25 @@ export const getAllAdmins = async (): Promise<AdminUser[]> => {
   }
 
   // 1. Fetch from Central Server API (persists across all devices and browsers)
-  try {
-    const res = await fetch('/api/admins');
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && Array.isArray(data.admins) && data.admins.length > 0) {
-        const serverAdmins: AdminUser[] = data.admins.filter((a: AdminUser) => !isTestAdmin(a));
-        serverAdmins.sort((a, b) => {
-          if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
-          if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
-          return (a.displayName || '').localeCompare(b.displayName || '');
-        });
-        localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(serverAdmins));
-        return serverAdmins;
+  if (getSessionToken()) {
+    try {
+      const res = await fetch('/api/admins', { headers: getAuthHeaders() });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.admins) && data.admins.length > 0) {
+          const serverAdmins: AdminUser[] = data.admins.filter((a: AdminUser) => !isTestAdmin(a));
+          serverAdmins.sort((a, b) => {
+            if (a.role === 'super_admin' && b.role !== 'super_admin') return -1;
+            if (a.role !== 'super_admin' && b.role === 'super_admin') return 1;
+            return (a.displayName || '').localeCompare(b.displayName || '');
+          });
+          localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(serverAdmins));
+          return serverAdmins;
+        }
       }
+    } catch (err) {
+      console.warn("Central server admins fetch note:", err);
     }
-  } catch (err) {
-    console.warn("Central server admins fetch note:", err);
   }
 
   // 2. Also check Firestore if available
@@ -189,8 +192,9 @@ export const subscribeToAdmins = (
   // Real-time Central Server SSE stream listener
   let sse: EventSource | null = null;
   try {
-    if (typeof window !== 'undefined' && 'EventSource' in window) {
-      sse = new EventSource('/api/members/events');
+    const token = getSessionToken();
+    if (typeof window !== 'undefined' && 'EventSource' in window && token) {
+      sse = new EventSource(`/api/members/events?token=${encodeURIComponent(token)}`);
       sse.addEventListener('admins_updated', () => {
         getAllAdmins().then((list) => {
           if (list && list.length > 0) callback(list);
@@ -242,6 +246,17 @@ export const subscribeToAdmins = (
 export const listAllAdmins = getAllAdmins;
 
 export const deleteAdminUser = async (uid: string): Promise<void> => {
+  // 1. Delete from Central Server API (enforces Super Admin RBAC)
+  if (getSessionToken()) {
+    const res = await fetch(`/api/admins/${encodeURIComponent(uid)}`, {
+      method: 'DELETE',
+      headers: getAuthHeaders()
+    });
+    if (res.status === 403) {
+      throw new Error('Only Super Administrators can delete administrator accounts.');
+    }
+  }
+
   try {
     await deleteDoc(doc(db, ADMINS_COLLECTION, uid));
   } catch (error) {
@@ -314,14 +329,19 @@ export const saveAdminUser = async (admin: AdminUser): Promise<void> => {
   }
 
   // 1. Sync to Central Server API (persists across all devices & sessions)
-  try {
-    await fetch('/api/admins', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(admin)
-    });
-  } catch (err) {
-    console.warn("Central server admin write note:", err);
+  if (getSessionToken()) {
+    try {
+      const res = await fetch('/api/admins', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(admin)
+      });
+      if (res.status === 403) {
+        console.warn("Admin registry write restricted to Super Admin.");
+      }
+    } catch (err) {
+      console.warn("Central server admin write note:", err);
+    }
   }
 
   // 2. Also try Firestore
@@ -428,6 +448,21 @@ export const updateAdminRoleOrStatus = async (
   uid: string,
   updates: Partial<Pick<AdminUser, 'role' | 'status' | 'displayName' | 'isActive'>>
 ): Promise<void> => {
+  // 1. Persist role/status change to Central Server API (enforces Super Admin RBAC)
+  const existingAdmins = await getAllAdmins();
+  const target = existingAdmins.find((a) => a.uid === uid);
+
+  if (getSessionToken()) {
+    const res = await fetch('/api/admins', {
+      method: 'POST',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ ...(target || {}), uid, ...updates })
+    });
+    if (res.status === 403) {
+      throw new Error('Only Super Administrators can modify administrator roles or account status.');
+    }
+  }
+
   try {
     await updateDoc(doc(db, ADMINS_COLLECTION, uid), updates);
   } catch (error) {
@@ -435,11 +470,10 @@ export const updateAdminRoleOrStatus = async (
   }
 
   try {
-    const admins = await getAllAdmins();
-    const index = admins.findIndex((a) => a.uid === uid);
+    const index = existingAdmins.findIndex((a) => a.uid === uid);
     if (index >= 0) {
-      admins[index] = { ...admins[index], ...updates };
-      localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(admins));
+      existingAdmins[index] = { ...existingAdmins[index], ...updates };
+      localStorage.setItem(LOCAL_ADMINS_KEY, JSON.stringify(existingAdmins));
     }
   } catch {
     // ignore

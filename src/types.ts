@@ -30,7 +30,12 @@ export interface Member {
   createdAt: string; // ISO string or formatted
   updatedAt: string;
   createdBy?: string;
+  registeredBy?: string;
+  createdByUid?: string;
+  createdByEmail?: string;
   updatedBy?: string;
+  updatedByUid?: string;
+  updatedByEmail?: string;
   branchId?: string;
 }
 
