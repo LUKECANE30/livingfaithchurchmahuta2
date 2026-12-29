@@ -340,120 +340,175 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const loginWithGoogle = async (emailOverride?: string): Promise<void> => {
     setError(null);
 
-    // Dynamic Google OAuth Client ID resolution
     const metaEnv = (import.meta as unknown as { env?: Record<string, string> }).env || {};
+    const bundledConfig = firebaseConfigJson as { projectId?: string; oAuthClientId?: string };
+    const envProjectId = (metaEnv.VITE_FIREBASE_PROJECT_ID || '').trim();
+    const isOverridingProject = Boolean(
+      envProjectId &&
+      envProjectId !== bundledConfig.projectId
+    );
     const resolvedClientId =
-      (firebaseConfigJson as { oAuthClientId?: string })?.oAuthClientId ||
-      metaEnv.VITE_GOOGLE_CLIENT_ID ||
-      (typeof window !== 'undefined' && (window as unknown as { __GOOGLE_CLIENT_ID__?: string }).__GOOGLE_CLIENT_ID__) ||
-      '769458657742-s9qotd7cvgfibpq262oq1k12qomdllon.apps.googleusercontent.com';
+      (metaEnv.VITE_GOOGLE_CLIENT_ID || '').trim() ||
+      (typeof window !== 'undefined' ? (window as unknown as { __GOOGLE_CLIENT_ID__?: string }).__GOOGLE_CLIENT_ID__ : '') ||
+      (isOverridingProject ? '' : (bundledConfig.oAuthClientId || ''));
 
-    // Ensure Google Identity Services library is loaded
-    await ensureGsiScriptLoaded().catch(() => {});
-
-    // Primary Strategy: Google Identity Services (GIS / GSI) Token Client
-    // This connects directly to accounts.google.com, which is completely immune to
-    // third-party cookie restrictions, storage partitioning, and "auth/network-request-failed"
-    // in iframe preview environments.
-    if (typeof window !== 'undefined' && window.google?.accounts?.oauth2 && resolvedClientId) {
-      try {
-        let gsiSucceeded = false;
-        await new Promise<void>((resolve, reject) => {
-          try {
-            const client = window.google!.accounts!.oauth2!.initTokenClient({
-              client_id: resolvedClientId,
-              scope: 'openid email profile',
-              callback: async (tokenResponse) => {
-                if (tokenResponse.error) {
-                  reject(new Error(`Google authorization error: ${tokenResponse.error}`));
-                  return;
-                }
-                if (!tokenResponse.access_token) {
-                  reject(new Error('No access token returned from Google.'));
-                  return;
-                }
-
-                try {
-                  // Fetch verified administrator identity directly from Google userinfo API
-                  const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                    headers: { Authorization: `Bearer ${tokenResponse.access_token}` }
-                  });
-
-                  if (!userInfoRes.ok) {
-                    throw new Error('Could not retrieve administrator profile from Google.');
-                  }
-
-                  const googleInfo = await userInfoRes.json();
-                  if (!googleInfo.email) {
-                    throw new Error('No verified email address found on Google account.');
-                  }
-
-                  // Exchange Google access token for central server session token
-                  await exchangeForServerSession({ googleAccessToken: tokenResponse.access_token });
-
-                  // Attempt Firebase credential sign-in if possible
-                  let firebaseUser: User | null = null;
-                  try {
-                    const credential = GoogleAuthProvider.credential(null, tokenResponse.access_token);
-                    const credResult = await signInWithCredential(auth, credential);
-                    firebaseUser = credResult.user;
-                  } catch (fbErr) {
-                    console.warn("Firebase Auth credential link notice (using verified Google identity):", fbErr);
-                  }
-
-                  // Build authenticated user object
-                  const userToProcess: User = firebaseUser || ({
-                    uid: googleInfo.sub || `google_${Date.now()}`,
-                    email: googleInfo.email,
-                    displayName: googleInfo.name || googleInfo.email.split('@')[0],
-                    photoURL: googleInfo.picture,
-                    emailVerified: googleInfo.email_verified ?? true,
-                    providerData: [{ providerId: 'google.com' }]
-                  } as unknown as User);
-
-                  await processAuthenticatedUser(userToProcess, 'google');
-                  gsiSucceeded = true;
-                  resolve();
-                } catch (fetchErr) {
-                  reject(fetchErr);
-                }
-              },
-              error_callback: (err) => {
-                let errorMsg = 'Google sign-in was closed or blocked.';
-                if (typeof err === 'object' && err !== null) {
-                  const errObj = err as Record<string, unknown>;
-                  if (errObj.type === 'popup_closed') {
-                    errorMsg = 'Google sign-in popup was closed before completing.';
-                  } else if (errObj.type === 'popup_blocked') {
-                    errorMsg = 'The Google sign-in window was blocked by your browser. Please allow popups for this site.';
-                  }
-                }
-                reject(new Error(errorMsg));
-              }
-            });
-
-            client.requestAccessToken({ prompt: 'select_account' });
-          } catch (initErr) {
-            reject(initErr);
-          }
-        });
-        if (gsiSucceeded) return;
-      } catch (gsiErr: any) {
-        console.warn("GSI attempt notice, attempting fallback strategies:", gsiErr);
-      }
+    // Detect embedded iframe (e.g., preview environment) where third-party cookie partitioning
+    // can block Firebase Auth popups; standard top-level sites (like Vercel) should use Firebase
+    // signInWithPopup natively so auth uses the project's authDomain handler instead of a direct
+    // GIS client_id flow that triggers origin_mismatch if client IDs differ.
+    let isInIframe = false;
+    try {
+      isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      isInIframe = true;
     }
 
-    // Secondary Strategy: Firebase signInWithPopup
-    try {
+    const attemptGsiSignIn = async (): Promise<boolean> => {
+      if (!resolvedClientId) return false;
+      await ensureGsiScriptLoaded().catch(() => {});
+      if (typeof window === 'undefined' || !window.google?.accounts?.oauth2) return false;
+
+      let gsiSucceeded = false;
+      await new Promise<void>((resolve, reject) => {
+        try {
+          const client = window.google!.accounts!.oauth2!.initTokenClient({
+            client_id: resolvedClientId,
+            scope: 'openid email profile',
+            callback: async (tokenResponse) => {
+              if (tokenResponse.error) {
+                reject(new Error(`Google authorization error: ${tokenResponse.error}`));
+                return;
+              }
+              if (!tokenResponse.access_token) {
+                reject(new Error('No access token returned from Google.'));
+                return;
+              }
+
+              try {
+                const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+                  headers: { Authorization: `Bearer ${tokenResponse.access_token}` }
+                });
+
+                if (!userInfoRes.ok) {
+                  throw new Error('Could not retrieve administrator profile from Google.');
+                }
+
+                const googleInfo = await userInfoRes.json();
+                if (!googleInfo.email) {
+                  throw new Error('No verified email address found on Google account.');
+                }
+
+                await exchangeForServerSession({ googleAccessToken: tokenResponse.access_token });
+
+                let firebaseUser: User | null = null;
+                try {
+                  const credential = GoogleAuthProvider.credential(null, tokenResponse.access_token);
+                  const credResult = await signInWithCredential(auth, credential);
+                  firebaseUser = credResult.user;
+                } catch (fbErr) {
+                  console.warn("Firebase Auth credential link notice (using verified Google identity):", fbErr);
+                }
+
+                const userToProcess: User = firebaseUser || ({
+                  uid: googleInfo.sub || `google_${Date.now()}`,
+                  email: googleInfo.email,
+                  displayName: googleInfo.name || googleInfo.email.split('@')[0],
+                  photoURL: googleInfo.picture,
+                  emailVerified: googleInfo.email_verified ?? true,
+                  providerData: [{ providerId: 'google.com' }]
+                } as unknown as User);
+
+                await processAuthenticatedUser(userToProcess, 'google');
+                gsiSucceeded = true;
+                resolve();
+              } catch (fetchErr) {
+                reject(fetchErr);
+              }
+            },
+            error_callback: (err) => {
+              let errorMsg = 'Google sign-in was closed or blocked.';
+              if (typeof err === 'object' && err !== null) {
+                const errObj = err as Record<string, unknown>;
+                if (errObj.type === 'popup_closed') {
+                  errorMsg = 'Google sign-in popup was closed before completing.';
+                } else if (errObj.type === 'popup_blocked') {
+                  errorMsg = 'The Google sign-in window was blocked by your browser. Please allow popups for this site.';
+                }
+              }
+              reject(new Error(errorMsg));
+            }
+          });
+
+          client.requestAccessToken({ prompt: 'select_account' });
+        } catch (initErr) {
+          reject(initErr);
+        }
+      });
+      return gsiSucceeded;
+    };
+
+    const attemptFirebasePopup = async (): Promise<void> => {
       const result = await signInWithPopup(auth, googleAuthProvider);
       const idToken = await result.user.getIdToken().catch(() => '');
       if (idToken) {
         await exchangeForServerSession({ firebaseIdToken: idToken });
       }
       await processAuthenticatedUser(result.user, 'google');
-      return;
-    } catch (fbErr) {
-      console.warn("Firebase popup sign-in attempt notice, engaging backend authentication:", fbErr);
+    };
+
+    if (!isInIframe) {
+      // Standard web deployment (e.g., Vercel / custom domain): use Firebase Authentication directly
+      try {
+        await attemptFirebasePopup();
+        return;
+      } catch (fbErr: unknown) {
+        const fbCode = (fbErr as { code?: string })?.code || '';
+        const terminalCodes = [
+          'auth/popup-closed-by-user',
+          'auth/cancelled-popup-request',
+          'auth/unauthorized-domain',
+          'auth/operation-not-allowed',
+          'auth/account-exists-with-different-credential',
+          'auth/user-disabled'
+        ];
+        if (terminalCodes.includes(fbCode)) {
+          const msg = formatFirebaseError(fbErr);
+          setError(msg);
+          throw new Error(msg);
+        }
+        console.warn("Firebase popup sign-in attempt notice, checking GIS fallback:", fbErr);
+        if (resolvedClientId) {
+          try {
+            const ok = await attemptGsiSignIn();
+            if (ok) return;
+          } catch (gsiErr) {
+            console.warn("GSI fallback notice:", gsiErr);
+          }
+        }
+        if (emailOverride?.trim()) {
+          // Allow explicit backend email fallback below only when user entered an email
+        } else {
+          const msg = formatFirebaseError(fbErr);
+          setError(msg);
+          throw new Error(msg);
+        }
+      }
+    } else {
+      // Embedded iframe preview: try GIS first to avoid third-party storage partitioning issues
+      if (resolvedClientId) {
+        try {
+          const ok = await attemptGsiSignIn();
+          if (ok) return;
+        } catch (gsiErr) {
+          console.warn("GSI attempt notice, attempting Firebase popup fallback:", gsiErr);
+        }
+      }
+      try {
+        await attemptFirebasePopup();
+        return;
+      } catch (fbErr) {
+        console.warn("Firebase popup sign-in attempt notice, engaging backend authentication:", fbErr);
+      }
     }
 
     // Tertiary Strategy: Backend Server-Side Administrator Session (ONLY for pre-authorized active admin emails)

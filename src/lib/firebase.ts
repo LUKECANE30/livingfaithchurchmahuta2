@@ -20,14 +20,17 @@ import { sanitizeErrorMessage } from './errorSanitizer';
 
 const metaEnv = (import.meta as unknown as { env?: Record<string, string> }).env || {};
 
-// Client-side Firebase configuration loaded securely from runtime config
+const cleanEnv = (val?: string): string => (typeof val === 'string' ? val.trim() : '');
+
+// Client-side Firebase configuration: environment variables take priority over bundled applet config
+// so external deployments (e.g., Vercel) always target their configured Firebase project.
 const firebaseConfig = {
-  apiKey: firebaseConfigJson.apiKey || metaEnv.VITE_FIREBASE_API_KEY || "",
-  authDomain: firebaseConfigJson.authDomain || metaEnv.VITE_FIREBASE_AUTH_DOMAIN || "",
-  projectId: firebaseConfigJson.projectId || metaEnv.VITE_FIREBASE_PROJECT_ID || "",
-  storageBucket: firebaseConfigJson.storageBucket || metaEnv.VITE_FIREBASE_STORAGE_BUCKET || "",
-  messagingSenderId: firebaseConfigJson.messagingSenderId || metaEnv.VITE_FIREBASE_MESSAGING_SENDER_ID || "",
-  appId: firebaseConfigJson.appId || metaEnv.VITE_FIREBASE_APP_ID || ""
+  apiKey: cleanEnv(metaEnv.VITE_FIREBASE_API_KEY) || firebaseConfigJson.apiKey || "",
+  authDomain: cleanEnv(metaEnv.VITE_FIREBASE_AUTH_DOMAIN) || firebaseConfigJson.authDomain || "",
+  projectId: cleanEnv(metaEnv.VITE_FIREBASE_PROJECT_ID) || firebaseConfigJson.projectId || "",
+  storageBucket: cleanEnv(metaEnv.VITE_FIREBASE_STORAGE_BUCKET) || firebaseConfigJson.storageBucket || "",
+  messagingSenderId: cleanEnv(metaEnv.VITE_FIREBASE_MESSAGING_SENDER_ID) || firebaseConfigJson.messagingSenderId || "",
+  appId: cleanEnv(metaEnv.VITE_FIREBASE_APP_ID) || firebaseConfigJson.appId || ""
 };
 
 let app: FirebaseApp;
@@ -56,8 +59,15 @@ try {
 
 // Initialize Firestore with multi-tab offline cache and ignoreUndefinedProperties
 let firestoreDb: Firestore;
-const configWithDbId = firebaseConfigJson as { firestoreDatabaseId?: string };
-const databaseId = configWithDbId.firestoreDatabaseId || "(default)";
+const configWithDbId = firebaseConfigJson as { firestoreDatabaseId?: string; projectId?: string };
+const envProjectId = cleanEnv(metaEnv.VITE_FIREBASE_PROJECT_ID);
+const isOverridingProject = Boolean(
+  envProjectId &&
+  envProjectId !== configWithDbId.projectId
+);
+const databaseId =
+  cleanEnv(metaEnv.VITE_FIREBASE_DATABASE_ID) ||
+  (isOverridingProject ? "(default)" : (configWithDbId.firestoreDatabaseId || "(default)"));
 
 try {
   firestoreDb = initializeFirestore(app, {

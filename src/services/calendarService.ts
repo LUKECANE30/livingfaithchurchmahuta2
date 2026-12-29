@@ -171,14 +171,21 @@ export const requestCalendarAccess = async (clientId?: string): Promise<string> 
     throw new Error('Google Identity Services library could not be loaded. Please check your internet connection.');
   }
 
-  // Client ID resolution from dynamic configuration
-  const configClientId = (firebaseConfigJson as { oAuthClientId?: string })?.oAuthClientId || '';
-  const metaEnvClientId = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_GOOGLE_CLIENT_ID || '';
+  // Client ID resolution: environment variable takes priority over bundled applet config
+  const bundledConfig = firebaseConfigJson as { projectId?: string; oAuthClientId?: string };
+  const metaEnv = (import.meta as unknown as { env?: Record<string, string> }).env || {};
+  const envProjectId = (metaEnv.VITE_FIREBASE_PROJECT_ID || '').trim();
+  const isOverridingProject = Boolean(
+    envProjectId &&
+    envProjectId !== bundledConfig.projectId
+  );
+  const configClientId = isOverridingProject ? '' : (bundledConfig.oAuthClientId || '');
+  const metaEnvClientId = (metaEnv.VITE_GOOGLE_CLIENT_ID || '').trim();
   const resolvedClientId =
     clientId ||
-    configClientId ||
     metaEnvClientId ||
     (window as unknown as { __GOOGLE_CLIENT_ID__?: string }).__GOOGLE_CLIENT_ID__ ||
+    configClientId ||
     '';
 
   if (!resolvedClientId) {
