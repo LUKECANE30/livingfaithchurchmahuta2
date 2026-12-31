@@ -1,0 +1,74 @@
+[
+  {
+    "id": "audit_1788870354981_y5js",
+    "timestamp": "2026-09-08T12:25:54.981Z",
+    "action": "ADMIN_LOGIN",
+    "adminUid": "jPg3hY9MZielh1AeWwb65nBnEdE2",
+    "adminName": "LUKE CANE",
+    "targetType": "auth",
+    "details": "Administrator authenticated via backend service: lukejirehcane@gmail.com",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1"
+  },
+  {
+    "id": "audit_1788869085372_xra7",
+    "timestamp": "2026-09-08T12:04:45.372Z",
+    "action": "ADMIN_LOGIN",
+    "adminUid": "jPg3hY9MZielh1AeWwb65nBnEdE2",
+    "adminName": "Luke Jireh Cane",
+    "targetType": "auth",
+    "details": "Administrator authenticated via backend service: lukejirehcane@gmail.com",
+    "ip": "127.0.0.1",
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0"
+  },
+  {
+    "id": "audit_1788868924362_oc2q",
+    "timestamp": "2026-09-08T12:02:04.362Z",
+    "action": "ADMIN_LOGIN",
+    "adminUid": "jPg3hY9MZielh1AeWwb65nBnEdE2",
+    "adminName": "Luke Jireh Cane",
+    "targetType": "auth",
+    "details": "Administrator authenticated via backend service: lukejirehcane@gmail.com",
+    "ip": "127.0.0.1",
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0"
+  },
+  {
+    "id": "audit_1788866934836_waw9",
+    "timestamp": "2026-09-08T11:28:54.836Z",
+    "action": "ADMIN_LOGIN",
+    "adminUid": "super_admin_luke",
+    "adminName": "Luke Jireh Cane",
+    "targetType": "auth",
+    "details": "Administrator authenticated via backend service: lukejirehcane@gmail.com",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1"
+  },
+  {
+    "id": "audit_1788802749017_aqpy",
+    "timestamp": "2026-09-07T17:39:09.017Z",
+    "action": "ADMIN_LOGIN",
+    "adminUid": "super_admin_luke",
+    "adminName": "Luke Jireh Cane",
+    "targetType": "auth",
+    "details": "Administrator authenticated via backend service: lukejirehcane@gmail.com",
+    "ip": "127.0.0.1",
+    "userAgent": "curl/7.88.1"
+  },
+  {
+    "id": "audit_1788801472715_0j4o",
+    "timestamp": "2026-09-07T17:17:52.537Z",
+    "action": "ADMIN_LOGOUT",
+    "performedBy": "jPg3hY9MZielh1AeWwb65nBnEdE2",
+    "performedByName": "LUKE CANE",
+    "targetType": "auth",
+    "description": "Administrator signed out: LUKE CANE",
+    "targetId": "",
+    "details": {}
+  },
+  {
+    "id": "audit_1788687767675_49te",
+    "timestamp": "2026-09-06T09:42:47.675Z",
+    "action": "TEST",
+    "description": "Testing audit log"
+  }
+]

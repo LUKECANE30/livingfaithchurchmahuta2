@@ -1,0 +1,225 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Identity & Role Helpers (Tiered RBAC with Active Status Verification)
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedSuperAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'lukejirehcane@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function adminDocPath() {
+      return /databases/$(database)/documents/adminUsers/$(request.auth.uid);
+    }
+
+    function hasAdminDoc() {
+      return isSignedIn() && exists(adminDocPath());
+    }
+
+    function adminDoc() {
+      return get(adminDocPath()).data;
+    }
+
+    function isDocActive(data) {
+      return (!('status' in data) || data.status == 'active')
+        && (!('isActive' in data) || data.isActive == true);
+    }
+
+    function isActiveAdmin() {
+      return isBootstrappedSuperAdmin()
+        || (hasAdminDoc()
+          && adminDoc().role in ['super_admin', 'admin']
+          && isDocActive(adminDoc()));
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedSuperAdmin()
+        || (hasAdminDoc()
+          && adminDoc().role == 'super_admin'
+          && isDocActive(adminDoc()));
+    }
+
+    // -------------------------------------------------------------------------
+    // Path & Field Validation Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidMemberData(data) {
+      return data.memberId is string
+        && data.memberId.size() > 0
+        && data.memberId.size() <= 64
+        && data.fullName is string
+        && data.fullName.size() > 0
+        && data.fullName.size() <= 200
+        && data.phoneNumber is string
+        && data.phoneNumber.size() > 0
+        && data.phoneNumber.size() <= 64
+        && data.isDeleted is bool
+        && isOptionalString(data, 'dateOfBirth', 32)
+        && isOptionalString(data, 'email', 254)
+        && isOptionalString(data, 'address', 500)
+        && isOptionalString(data, 'department', 120)
+        && isOptionalString(data, 'unit', 120)
+        && isOptionalString(data, 'notes', 5000)
+        && isOptionalString(data, 'photoURL', 2000)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalString(data, 'createdBy', 200)
+        && isOptionalString(data, 'registeredBy', 200)
+        && isOptionalString(data, 'createdByUid', 128)
+        && isOptionalString(data, 'createdByEmail', 254)
+        && isOptionalString(data, 'updatedBy', 200)
+        && isOptionalString(data, 'updatedByUid', 128)
+        && isOptionalString(data, 'updatedByEmail', 254)
+        && isOptionalString(data, 'deletedBy', 200)
+        && isOptionalString(data, 'deletedAt', 64);
+    }
+
+    function isImmutableFieldPreserved(field) {
+      return !(field in resource.data)
+        || resource.data[field] == null
+        || resource.data[field] == ''
+        || (field in request.resource.data && request.resource.data[field] == resource.data[field]);
+    }
+
+    function isImmutableMemberAttributionPreserved() {
+      return request.resource.data.memberId == resource.data.memberId
+        && isImmutableFieldPreserved('createdAt')
+        && isImmutableFieldPreserved('createdBy')
+        && isImmutableFieldPreserved('registeredBy')
+        && isImmutableFieldPreserved('createdByUid')
+        && isImmutableFieldPreserved('createdByEmail');
+    }
+
+    function isValidAdminData(data) {
+      return data.email is string
+        && data.email.size() > 0
+        && data.email.size() <= 254
+        && data.role in ['super_admin', 'admin']
+        && (!('status' in data) || data.status in ['active', 'suspended'])
+        && (!('isActive' in data) || data.isActive is bool)
+        && isOptionalString(data, 'uid', 128)
+        && isOptionalString(data, 'displayName', 200)
+        && isOptionalString(data, 'photoURL', 2000)
+        && isOptionalString(data, 'authProvider', 64);
+    }
+
+    function isValidAdminSelfUpdate(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName',
+          'photoURL',
+          'lastLogin',
+          'lastLoginAt',
+          'updatedAt'
+        ]);
+    }
+
+    function isValidSettingsData(data) {
+      return data.churchName is string
+        && data.churchName.size() > 0
+        && data.churchName.size() <= 200
+        && data.memberIdPrefix is string
+        && data.memberIdPrefix.size() > 0
+        && data.memberIdPrefix.size() <= 20
+        && (!('nextSequenceNumber' in data) || data.nextSequenceNumber is number)
+        && (!('departments' in data) || (data.departments is list && data.departments.size() <= 100))
+        && (!('units' in data) || (data.units is list && data.units.size() <= 200));
+    }
+
+    function isValidAuditLogData(data) {
+      return data.action is string
+        && data.action.size() > 0
+        && data.action.size() <= 100
+        && data.performedBy is string
+        && data.performedBy.size() > 0
+        && data.performedBy.size() <= 128
+        && data.timestamp is string
+        && data.timestamp.size() > 0
+        && data.timestamp.size() <= 64
+        && isOptionalString(data, 'performedByName', 200)
+        && isOptionalString(data, 'targetId', 128)
+        && isOptionalString(data, 'targetType', 64)
+        && isOptionalString(data, 'description', 1000);
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Church Membership Collection
+    // All active administrators (Super Admin + Regular Admins) can read/list
+    // the complete shared directory regardless of who registered a member.
+    // Original creator attribution fields are immutable after registration.
+    // Only Super Admin may permanently delete member documents.
+    // -------------------------------------------------------------------------
+    match /members/{memberId} {
+      allow get: if isActiveAdmin() && isValidId(memberId);
+      allow list: if isActiveAdmin();
+      allow create: if isActiveAdmin()
+        && isValidId(memberId)
+        && isValidMemberData(request.resource.data)
+        && request.resource.data.isDeleted == false;
+      allow update: if isActiveAdmin()
+        && isValidId(memberId)
+        && isValidMemberData(request.resource.data)
+        && isImmutableMemberAttributionPreserved();
+      allow delete: if isSuperAdmin() && isValidId(memberId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Church Settings Collection (Read: all admins, Write: Super Admin only)
+    // -------------------------------------------------------------------------
+    match /churchSettings/{settingId} {
+      allow read: if isActiveAdmin();
+      allow create, update: if isSuperAdmin()
+        && isValidId(settingId)
+        && isValidSettingsData(request.resource.data);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Admin Users Collection
+    // Read: all active admins (plus self lookup). Manage roles/status/deletion:
+    // Super Admin only. Individual admins may only update non-privileged fields.
+    // -------------------------------------------------------------------------
+    match /adminUsers/{userId} {
+      allow get: if isActiveAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isActiveAdmin();
+      allow create: if isSuperAdmin() && isValidId(userId) && isValidAdminData(request.resource.data);
+      allow update: if isValidId(userId)
+        && ((isSuperAdmin() && isValidAdminData(request.resource.data))
+          || (isValidAdminSelfUpdate(userId) && isValidAdminData(request.resource.data)));
+      allow delete: if isSuperAdmin() && isValidId(userId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Audit Logs Collection (Read & Create: active admins, Immutable thereafter)
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow read: if isActiveAdmin();
+      allow create: if isActiveAdmin()
+        && isValidId(logId)
+        && isValidAuditLogData(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Default-Deny Catch-All
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
