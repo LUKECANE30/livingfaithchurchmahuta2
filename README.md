@@ -4,6 +4,8 @@ Records members' bio data and tracks their birthdays.
 
 ## Run it
 
+Copy `.env.example` to `.env.local` and fill in the Firebase values first.
+
     bun install
     bun run dev      # development, http://localhost:3000
     bun run build

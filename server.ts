@@ -47,15 +47,8 @@ const loadSessionSecret = (): string => {
 };
 const SESSION_SECRET = loadSessionSecret();
 
-// Read Firebase public Web API key from firebase-applet-config.json for ID token verification
-let FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || '';
-try {
-  const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
-  if (fs.existsSync(cfgPath)) {
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    if (!FIREBASE_WEB_API_KEY && cfg.apiKey) FIREBASE_WEB_API_KEY = String(cfg.apiKey);
-  }
-} catch {}
+// Firebase Web API key, used to verify ID tokens
+const FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY || '';
 
 interface SessionPayload {
   uid: string;
