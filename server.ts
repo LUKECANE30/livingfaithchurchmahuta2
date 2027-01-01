@@ -361,6 +361,23 @@ app.get('/api/health', (req: CustomRequest, res: Response) => {
   });
 });
 
+// A signed-in member sees only the record that carries their own verified email
+app.post('/api/me', async (req: CustomRequest, res: Response, next: NextFunction) => {
+  try {
+    const verified = await verifyFirebaseIdToken(String(req.body?.firebaseIdToken || ''));
+    if (!verified || !verified.emailVerified) {
+      throw new UnauthorizedError('A verified sign-in is required.');
+    }
+    const records = getAllMembers()
+      .filter((m) => !m.isDeleted && (m.email || '').trim().toLowerCase() === verified.email)
+      .map(({ memberId, fullName, phoneNumber, dateOfBirth, gender, email, address, department, unit, maritalStatus }) =>
+        ({ memberId, fullName, phoneNumber, dateOfBirth, gender, email, address, department, unit, maritalStatus }));
+    res.json({ success: true, records, requestId: req.requestId });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Central Member Directory Endpoints (Shared Across All Administrators)
 // Keep track of connected SSE clients across all admin sessions for instant real-time synchronization
 const sseClients = new Set<Response>();
@@ -765,8 +782,8 @@ app.post('/api/auth/session', async (req: CustomRequest, res: Response, next: Ne
     if (!adminRecord && !isPrimarySuperAdmin) {
       throw new ForbiddenError('This email is not registered as an authorized church administrator.');
     }
-    if (googleAccessToken && !verified.emailVerified) {
-      throw new UnauthorizedError('Your Google email address is not verified.');
+    if (!verified.emailVerified) {
+      throw new UnauthorizedError('Please verify your email address before signing in.');
     }
 
     if (!adminRecord) {

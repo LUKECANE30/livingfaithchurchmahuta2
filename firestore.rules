@@ -15,16 +15,26 @@ service cloud.firestore {
         && request.auth.token.email_verified == true;
     }
 
-    function adminDocPath() {
+    // Admins added by the Super Admin are stored under their email address;
+    // older records are stored under the Firebase account ID.
+    function emailDocPath() {
+      return /databases/$(database)/documents/adminUsers/$(request.auth.token.email.lower());
+    }
+
+    function uidDocPath() {
       return /databases/$(database)/documents/adminUsers/$(request.auth.uid);
     }
 
+    function hasEmailDoc() {
+      return isSignedIn() && request.auth.token.email_verified == true && exists(emailDocPath());
+    }
+
     function hasAdminDoc() {
-      return isSignedIn() && exists(adminDocPath());
+      return hasEmailDoc() || (isSignedIn() && exists(uidDocPath()));
     }
 
     function adminDoc() {
-      return get(adminDocPath()).data;
+      return hasEmailDoc() ? get(emailDocPath()).data : get(uidDocPath()).data;
     }
 
     function isDocActive(data) {
@@ -74,7 +84,7 @@ service cloud.firestore {
         && isOptionalString(data, 'department', 120)
         && isOptionalString(data, 'unit', 120)
         && isOptionalString(data, 'notes', 5000)
-        && isOptionalString(data, 'photoURL', 2000)
+        && isOptionalString(data, 'photoURL', 500000)
         && isOptionalString(data, 'createdAt', 64)
         && isOptionalString(data, 'updatedAt', 64)
         && isOptionalString(data, 'createdBy', 200)
@@ -167,6 +177,10 @@ service cloud.firestore {
     match /members/{memberId} {
       allow get: if isActiveAdmin() && isValidId(memberId);
       allow list: if isActiveAdmin();
+      // A signed-in member may read only the record carrying their own verified email
+      allow get, list: if isSignedIn()
+        && request.auth.token.email_verified == true
+        && resource.data.email == request.auth.token.email;
       allow create: if isActiveAdmin()
         && isValidId(memberId)
         && isValidMemberData(request.resource.data)
@@ -195,7 +209,8 @@ service cloud.firestore {
     // Super Admin only. Individual admins may only update non-privileged fields.
     // -------------------------------------------------------------------------
     match /adminUsers/{userId} {
-      allow get: if isActiveAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow get: if isActiveAdmin() || (isSignedIn()
+        && (request.auth.uid == userId || request.auth.token.email.lower() == userId));
       allow list: if isActiveAdmin();
       allow create: if isSuperAdmin() && isValidId(userId) && isValidAdminData(request.resource.data);
       allow update: if isValidId(userId)
