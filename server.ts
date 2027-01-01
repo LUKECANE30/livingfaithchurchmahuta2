@@ -9,7 +9,6 @@ import {
   upsertMember,
   deleteMemberById,
   hardDeleteMemberById,
-  reserveNextMemberId,
   syncMembersBatch,
   deduplicateMembersServer,
   getChurchSettingsServer,
@@ -348,30 +347,6 @@ app.use((err: unknown, req: CustomRequest, res: Response, next: NextFunction) =>
 app.use(express.urlencoded({ extended: true, limit: '5mb' }));
 
 // ==========================================
-// 4. Safe JSON Response Helper
-// ==========================================
-
-export const sendSafeError = (
-  res: Response,
-  statusCode: number,
-  errorCode: string,
-  userMessage: string,
-  details?: Record<string, string>,
-  requestId?: string
-) => {
-  res.status(statusCode).json({
-    success: false,
-    error: {
-      code: errorCode,
-      message: userMessage,
-      ...(details ? { details } : {})
-    },
-    timestamp: new Date().toISOString(),
-    ...(requestId ? { requestId } : {})
-  });
-};
-
-// ==========================================
 // 5. Structured API Routes
 // ==========================================
 
@@ -381,23 +356,6 @@ app.get('/api/health', (req: CustomRequest, res: Response) => {
     success: true,
     status: 'healthy',
     environment: process.env.NODE_ENV || 'development',
-    timestamp: new Date().toISOString(),
-    requestId: req.requestId
-  });
-});
-
-// System Status API
-app.get('/api/system/status', (req: CustomRequest, res: Response) => {
-  const members = getAllMembers();
-  res.json({
-    success: true,
-    church: {
-      name: 'Living Faith Church Mahuta, Kaduna',
-      system: 'Church Membership & Workforce Management',
-      storageEngine: 'Centralized Server Database + Multi-Admin Real-Time Sync',
-      securityProfile: 'Strict Safe-Error Shield Active',
-      totalMembers: members.length
-    },
     timestamp: new Date().toISOString(),
     requestId: req.requestId
   });
@@ -691,77 +649,6 @@ app.post('/api/members/deduplicate', requireSuperAdmin, (req: CustomRequest, res
   }
 });
 
-// Member Payload Server-Side Validation Route
-app.post('/api/members/validate', (req: CustomRequest, res: Response, next: NextFunction) => {
-  try {
-    const { fullName, phoneNumber, dateOfBirth, email } = req.body || {};
-    const fieldErrors: Record<string, string> = {};
-
-    if (!fullName || typeof fullName !== 'string' || fullName.trim().length < 3) {
-      fieldErrors.fullName = 'Full Name is required and must contain at least 3 characters.';
-    }
-
-    if (!phoneNumber || typeof phoneNumber !== 'string' || phoneNumber.replace(/\D/g, '').length < 8) {
-      fieldErrors.phoneNumber = 'A valid phone number with at least 8 digits is required.';
-    }
-
-    if (!dateOfBirth || typeof dateOfBirth !== 'string') {
-      fieldErrors.dateOfBirth = 'Date of birth is required.';
-    } else {
-      const parsedDob = new Date(dateOfBirth);
-      if (isNaN(parsedDob.getTime()) || parsedDob > new Date()) {
-        fieldErrors.dateOfBirth = 'Date of birth must be a valid past date.';
-      }
-    }
-
-    if (email && typeof email === 'string' && email.trim()) {
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(email.trim())) {
-        fieldErrors.email = 'Please provide a valid email format.';
-      }
-    }
-
-    if (Object.keys(fieldErrors).length > 0) {
-      throw new ValidationError('Validation failed for one or more member profile fields.', fieldErrors);
-    }
-
-    res.json({
-      success: true,
-      message: 'Member data passed server-side schema validation.',
-      timestamp: new Date().toISOString(),
-      requestId: req.requestId
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// Audit Event Ingestion & Verification
-app.post('/api/audit/verify', (req: CustomRequest, res: Response, next: NextFunction) => {
-  try {
-    const { eventType, adminUid, actionDescription } = req.body || {};
-
-    if (!eventType || typeof eventType !== 'string') {
-      throw new BadRequestError('Audit eventType is required.');
-    }
-    if (!adminUid || typeof adminUid !== 'string') {
-      throw new UnauthorizedError('Administrator identity is required for audit event verification.');
-    }
-    if (!actionDescription || typeof actionDescription !== 'string') {
-      throw new BadRequestError('Audit actionDescription is required.');
-    }
-
-    res.json({
-      success: true,
-      verified: true,
-      loggedAt: new Date().toISOString(),
-      requestId: req.requestId
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
 // Central Church Settings API (Read: all active admins; Write: Super Admin only)
 app.get('/api/settings', requireAdmin, (req: CustomRequest, res: Response) => {
   const settings = getChurchSettingsServer();
@@ -788,8 +675,8 @@ app.post('/api/audit-logs', requireAdmin, (req: CustomRequest, res: Response) =>
   const actor = getActorMeta(req, req.body?.performedByName);
   const saved = saveAuditLogServer({
     ...(req.body || {}),
-    performedBy: req.body?.performedBy || actor.uid || actor.email,
-    performedByName: req.body?.performedByName || actor.name
+    performedBy: actor.uid || actor.email,
+    performedByName: actor.name
   });
   res.status(201).json({ success: true, log: saved, requestId: req.requestId });
 });
@@ -874,12 +761,20 @@ app.post('/api/auth/session', async (req: CustomRequest, res: Response, next: Ne
 
     const isPrimarySuperAdmin = verified.email.toLowerCase() === 'lukejirehcane@gmail.com' && Boolean(verified.emailVerified);
 
+    // Only people already on the administrator list (or the primary Super Admin) may sign in
+    if (!adminRecord && !isPrimarySuperAdmin) {
+      throw new ForbiddenError('This email is not registered as an authorized church administrator.');
+    }
+    if (googleAccessToken && !verified.emailVerified) {
+      throw new UnauthorizedError('Your Google email address is not verified.');
+    }
+
     if (!adminRecord) {
       adminRecord = {
         uid: verified.uid || `admin_${Date.now()}`,
         email: verified.email,
         displayName: verified.displayName || verified.email.split('@')[0],
-        role: isPrimarySuperAdmin || allAdmins.length === 0 ? 'super_admin' : 'admin',
+        role: 'super_admin',
         status: 'active',
         isActive: true,
         photoURL: verified.photoURL || undefined,
@@ -923,141 +818,6 @@ app.post('/api/auth/session', async (req: CustomRequest, res: Response, next: Ne
   }
 });
 
-app.post('/api/auth/google', async (req: CustomRequest, res: Response, next: NextFunction) => {
-  try {
-    const { token, email, displayName, photoURL } = req.body || {};
-
-    let verifiedEmail = '';
-    let verifiedName = typeof displayName === 'string' ? displayName.trim() : '';
-    let verifiedPhoto = typeof photoURL === 'string' ? photoURL : '';
-    let verifiedUid = '';
-    let tokenVerified = false;
-
-    // 1. If client provided a Google OAuth Bearer token, verify it directly with Google APIs
-    if (token && typeof token === 'string') {
-      const googleUser = await verifyGoogleAccessToken(token);
-      if (googleUser) {
-        verifiedEmail = googleUser.email;
-        verifiedName = googleUser.displayName || verifiedName;
-        verifiedPhoto = googleUser.photoURL || verifiedPhoto;
-        verifiedUid = googleUser.uid;
-        tokenVerified = true;
-      } else {
-        throw new UnauthorizedError('The Google access token could not be verified.');
-      }
-    }
-
-    const allAdmins = getAllAdminsServer();
-
-    // 2. Fallback when iframe popup/cookie policies block OAuth:
-    // ONLY allow emails that already exist as active administrators in the church registry.
-    if (!tokenVerified) {
-      const requestedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-      if (!requestedEmail) {
-        throw new UnauthorizedError('Administrator email or verified OAuth token is required.');
-      }
-      const existingMatch = allAdmins.find(
-        (a) => a.email && a.email.toLowerCase() === requestedEmail
-      );
-      if (!existingMatch) {
-        throw new ForbiddenError('This email is not registered as an authorized church administrator.');
-      }
-      verifiedEmail = existingMatch.email.toLowerCase();
-      verifiedName = existingMatch.displayName || verifiedName;
-      verifiedUid = existingMatch.uid;
-    }
-
-    let adminRecord = allAdmins.find(
-      (a) => a.email && a.email.toLowerCase() === verifiedEmail.toLowerCase()
-    );
-
-    const isSuperAdminEmail = verifiedEmail.toLowerCase() === 'lukejirehcane@gmail.com' && tokenVerified;
-
-    if (!adminRecord) {
-      adminRecord = {
-        uid: verifiedUid || `admin_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-        email: verifiedEmail,
-        displayName: verifiedName || verifiedEmail.split('@')[0],
-        role: isSuperAdminEmail || allAdmins.length === 0 ? 'super_admin' : 'admin',
-        status: 'active',
-        isActive: true,
-        photoURL: verifiedPhoto || undefined,
-        authProvider: 'google',
-        createdAt: new Date().toISOString(),
-        lastLogin: new Date().toISOString(),
-        lastLoginAt: new Date().toISOString()
-      };
-      saveAdminServer(adminRecord);
-    } else {
-      if (adminRecord.status === 'suspended' || adminRecord.isActive === false) {
-        throw new ForbiddenError('This administrator account has been disabled. Please contact the Super Admin.');
-      }
-      adminRecord = {
-        ...adminRecord,
-        displayName: (tokenVerified ? verifiedName : adminRecord.displayName) || adminRecord.displayName,
-        photoURL: verifiedPhoto || adminRecord.photoURL,
-        lastLogin: new Date().toISOString(),
-        lastLoginAt: new Date().toISOString()
-      };
-      saveAdminServer(adminRecord);
-    }
-
-    const sessionToken = signSessionToken(adminRecord);
-
-    // Record server audit log for backend authentication
-    saveAuditLogServer({
-      action: 'ADMIN_LOGIN',
-      adminUid: adminRecord.uid,
-      adminName: adminRecord.displayName,
-      targetType: 'auth',
-      details: `Administrator authenticated via backend service: ${verifiedEmail}`,
-      ip: req.ip || req.socket.remoteAddress || '127.0.0.1',
-      userAgent: req.headers['user-agent'] || 'App Client'
-    });
-
-    res.json({
-      success: true,
-      message: 'Authentication successful',
-      sessionToken,
-      user: {
-        uid: adminRecord.uid,
-        email: adminRecord.email,
-        displayName: adminRecord.displayName,
-        photoURL: adminRecord.photoURL,
-        authProvider: adminRecord.authProvider || 'google'
-      },
-      profile: adminRecord,
-      timestamp: new Date().toISOString(),
-      requestId: req.requestId
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// Safe Error Simulation Endpoint (for verifying structured safe errors)
-app.get('/api/test/simulate-error', (req: CustomRequest, res: Response, next: NextFunction) => {
-  const type = req.query.type as string;
-  try {
-    if (type === 'bad-request') {
-      throw new BadRequestError('Simulation: Missing mandatory query parameter.');
-    } else if (type === 'unauthorized') {
-      throw new UnauthorizedError('Simulation: Administrator session expired.');
-    } else if (type === 'forbidden') {
-      throw new ForbiddenError('Simulation: Super Administrator role required.');
-    } else if (type === 'validation') {
-      throw new ValidationError('Simulation: Validation failed.', { field: 'Field is invalid' });
-    } else if (type === 'rate-limit') {
-      throw new RateLimitError('Simulation: Too many attempts.');
-    } else {
-      // Simulate raw unexpected crash / runtime error
-      throw new Error('SIMULATED_INTERNAL_DATABASE_CRASH: connection refused at /internal/db.ts:42');
-    }
-  } catch (err) {
-    next(err);
-  }
-});
-
 // ==========================================
 // 6. 404 Handler for Unknown API Endpoints
 // ==========================================
@@ -1080,7 +840,7 @@ app.all('/api/*', (req: CustomRequest, res: Response) => {
 // ==========================================
 // CRITICAL: NEVER EXPOSE STACK TRACE TO CLIENT!
 
-app.use('/api', (err: unknown, req: CustomRequest, res: Response, next: NextFunction) => {
+app.use('/api', (err: unknown, req: CustomRequest, res: Response, _next: NextFunction) => { // Express needs all 4 args for error handlers
   const requestId = req.requestId || 'req_unknown';
 
   // Server-side logging for diagnostics ONLY (never forwarded to client)
@@ -1165,7 +925,7 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req: Request, res: Response) => {
+    app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
