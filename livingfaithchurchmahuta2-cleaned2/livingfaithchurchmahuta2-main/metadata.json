@@ -1,6 +1,0 @@
-{
-  "name": "Church Membership Management",
-  "description": "A modern, secure web application for LIVING FAITH CHURCH MAHUTA, KADUNA to manage church members, workforce departments, photographs, birthdays, and records.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
